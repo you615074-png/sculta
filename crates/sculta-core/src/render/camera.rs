@@ -50,6 +50,9 @@ impl Frame {
         let near = direction.len() * 1e-4;
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for &p in &mesh.verts {
+            if !p.is_finite() {
+                return Err("cannot render mesh with non-finite vertex coordinates".into());
+            }
             let d = (p - eye).dot(axes.fwd).max(near);
             lo = lo.min(d);
             hi = hi.max(d);
@@ -127,10 +130,12 @@ impl Frame {
                 out.faces.push(face.clone());
                 continue;
             }
-            // Intersections share positions, but each face owns its corner colours.
+            // Intersections share positions, but each face owns its corner colours and UVs.
             let has_colors = face.colors.len() == face.verts.len();
+            let has_uvs = face.uvs.len() == face.verts.len();
             for tri in mesh.triangulate_face_corners(i) {
                 let mut colors = Vec::new();
+                let mut uvs = Vec::new();
                 let mut clipped = smallvec::SmallVec::<[usize; 4]>::new();
                 for (u, v) in tri.into_iter().zip([tri[1], tri[2], tri[0]]) {
                     let (a, b) = (face.verts[u], face.verts[v]);
@@ -140,6 +145,9 @@ impl Frame {
                         clipped.push(a);
                         if has_colors {
                             colors.push(face.colors[u]);
+                        }
+                        if has_uvs {
+                            uvs.push(face.uvs[u]);
                         }
                     }
                     if (da < self.near && db > self.near) || (da > self.near && db < self.near) {
@@ -154,12 +162,20 @@ impl Frame {
                             let (x, y) = (face.colors[u], face.colors[v]);
                             colors.push(std::array::from_fn(|j| x[j] + (y[j] - x[j]) * t as f32));
                         }
+                        if has_uvs {
+                            let (x, y) = (face.uvs[u], face.uvs[v]);
+                            uvs.push([
+                                x[0] + (y[0] - x[0]) * t as f32,
+                                x[1] + (y[1] - x[1]) * t as f32,
+                            ]);
+                        }
                     }
                 }
                 if clipped.len() >= 3 {
                     let index = out.add_face(clipped, face.op_id, None);
                     out.faces[index].mat_id = face.mat_id;
                     out.faces[index].colors = colors;
+                    out.faces[index].uvs = uvs;
                 }
             }
         }
@@ -210,5 +226,40 @@ mod tests {
         );
         assert_eq!(tri.colors, [green; 3]);
         assert_eq!((tri.op_id, tri.mat_id), (4, 1));
+    }
+
+    #[test]
+    fn clip_interpolates_face_local_uvs_across_near_plane() {
+        let mut mesh = PolyMesh::new();
+        let a = mesh.add_vert(Vec3::new(-1., 0., 0.));
+        let b = mesh.add_vert(Vec3::new(1., 2., 0.));
+        let c = mesh.add_vert(Vec3::new(-1., 2., 1.));
+        let d = mesh.add_vert(Vec3::new(1., 0., -1.));
+        let first = mesh.add_face(vec![a, b, c], 3, None);
+        mesh.faces[first].uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let second = mesh.add_face(vec![b, a, d], 4, None);
+        mesh.faces[second].uvs = vec![[0.2, 0.8], [0.8, 0.2], [0.5, 0.5]];
+
+        let camera = Camera {
+            eye: [0.; 3],
+            target: [0., 10000., 0.],
+            up: [0., 0., 1.],
+            width: 128,
+            height: 128,
+            ortho_height: None,
+            fov_y_degrees: Some(90.),
+        };
+        let cut = Frame::new(&camera, &mesh)
+            .expect("valid camera")
+            .clip(&mesh)
+            .expect("near plane cuts mesh");
+        let (quad, tri) = (&cut.faces[0], &cut.faces[1]);
+        assert_eq!(quad.uvs.len(), quad.verts.len());
+        assert_eq!(tri.uvs.len(), tri.verts.len());
+        assert_eq!(quad.uvs, [[0.5, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 0.5]]);
+        // Second triangle keeps vertex `b` ([0.2, 0.8]) and bisects edges (b,a) and (b,d).
+        assert_eq!(tri.uvs[0], [0.2, 0.8]);
+        assert!((tri.uvs[1][0] - 0.5).abs() < 1e-6 && (tri.uvs[1][1] - 0.5).abs() < 1e-6);
+        assert!((tri.uvs[2][0] - 0.35).abs() < 1e-6 && (tri.uvs[2][1] - 0.65).abs() < 1e-6);
     }
 }

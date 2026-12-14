@@ -26,7 +26,7 @@ fn write_stdout_line(line: &str) -> bool {
 }
 
 const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
-const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso]";
+const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso] [--quality fast|studio]";
 
 fn command_usage(cmd: &str) -> Option<String> {
     let options = match cmd {
@@ -34,7 +34,7 @@ fn command_usage(cmd: &str) -> Option<String> {
             "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {PREVIEW_OPTIONS} [file|-]"
         ),
         "render" => format!(
-            "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG] [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
+            "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG] [[--size PX] [--view quad|front|back|right|left|top|iso] | --camera FILE] [--quality fast|studio] [file|-]"
         ),
         "draw" => format!(
             "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG [--render PNG] {PREVIEW_OPTIONS} [file|-]"
@@ -65,6 +65,7 @@ fn print_help() {
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
+           --quality MODE        Preview quality: fast|studio (default: fast)\n\
            --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
                                  and ortho_height or fov_y_degrees)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
@@ -358,6 +359,7 @@ fn main() {
     let mut draw_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
+    let mut render_quality = sculta_core::render::RenderQuality::Fast;
     let mut camera_path = None;
     let mut preset_option = false;
     let mut in_file: Option<String> = None;
@@ -463,6 +465,18 @@ fn main() {
                     process::exit(2);
                 }
                 render_view = args[i + 1].clone();
+                i += 2;
+            }
+            "--quality" => {
+                if option_value(&args, i).is_none() {
+                    eprintln!("ERR: --quality requires value (fast|studio)");
+                    process::exit(2);
+                }
+                render_quality = sculta_core::render::RenderQuality::parse(&args[i + 1])
+                    .unwrap_or_else(|e| {
+                        eprintln!("ERR: {e}");
+                        process::exit(2);
+                    });
                 i += 2;
             }
             "--strict" => {
@@ -664,11 +678,33 @@ fn main() {
             for out in out_paths.iter().chain(render_path.iter()) {
                 if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
                     let res = if let Some(ref path) = camera_path {
-                        camera::render(&scene, export_scene, path, out)
-                    } else if export_scene {
-                        scene.render_preview_scene_view(out, render_size, &render_view)
+                        if render_quality == sculta_core::render::RenderQuality::Fast {
+                            camera::render(&scene, export_scene, path, out)
+                        } else {
+                            render_camera_with_quality(&scene, export_scene, path, out, render_quality)
+                        }
+                    } else if render_quality == sculta_core::render::RenderQuality::Fast {
+                        if export_scene {
+                            scene.render_preview_scene_view(out, render_size, &render_view)
+                        } else {
+                            scene.render_preview_view(out, None, render_size, &render_view)
+                        }
                     } else {
-                        scene.render_preview_view(out, None, render_size, &render_view)
+                        let mesh = if export_scene {
+                            scene.merged_scene_mesh()
+                        } else {
+                            scene.merged_mesh(None)
+                        };
+                        mesh.and_then(|m| {
+                            sculta_core::render::render_view_png_with_quality(
+                                &m,
+                                out,
+                                render_size,
+                                &render_view,
+                                render_quality,
+                            )
+                            .map_err(sculta_core::SceneError::OpFailed)
+                        })
                     };
                     if let Err(e) = res {
                         fail_output(format!("render failed: {e}"));
@@ -766,4 +802,27 @@ fn require_extension(flag: &str, path: &Path, ext: &str) {
         eprintln!("ERR: {flag} expects a .{ext} path (got '{}')", path.display());
         process::exit(2);
     }
+}
+
+fn render_camera_with_quality(
+    scene: &Scene,
+    all: bool,
+    path: &Path,
+    png: &Path,
+    quality: sculta_core::render::RenderQuality,
+) -> Result<(), sculta_core::SceneError> {
+    let camera: sculta_core::render::Camera = serde_json::from_slice(
+        &std::fs::read(path)
+            .map_err(|e| sculta_core::SceneError::OpFailed(format!("read {}: {e}", path.display())))?,
+    )
+    .map_err(|e| sculta_core::SceneError::OpFailed(format!("camera {}: {e}", path.display())))?;
+    let mesh = if all {
+        scene.merged_scene_mesh()?
+    } else {
+        scene.merged_mesh(None)?
+    };
+    let image = sculta_core::render::render_camera_png_bytes_with_quality(&mesh, &camera, quality)
+        .map_err(sculta_core::SceneError::OpFailed)?;
+    std::fs::write(png, image)
+        .map_err(|e| sculta_core::SceneError::OpFailed(format!("write {}: {e}", png.display())))
 }

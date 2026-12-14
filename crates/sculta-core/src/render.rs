@@ -15,8 +15,37 @@ use std::path::Path;
 
 mod blend;
 mod camera;
+mod shading;
+mod shadow;
+pub mod texture;
 pub use camera::Camera;
 use camera::Frame;
+pub use texture::{decode_png, DecodedImage};
+
+/// Rendering quality preset for the pure-Rust software preview renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderQuality {
+    /// Default ultra-fast (<3 ms) flat/Gouraud preview renderer.
+    #[default]
+    Fast,
+    /// Zero-GPU Studio pipeline: 512x512 directional shadow map (2x2 PCF),
+    /// Cook-Torrance GGX PBR + analytic Studio Softbox IBL, pure-Rust PNG
+    /// textures, and screen-space pseudo-refraction (SSR-Lite).
+    Studio,
+}
+
+impl RenderQuality {
+    /// Parse a render quality preset (`fast` or `studio`).
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "fast" => Ok(Self::Fast),
+            "studio" => Ok(Self::Studio),
+            other => Err(format!(
+                "unknown render quality '{other}' (expected fast|studio)"
+            )),
+        }
+    }
+}
 
 thread_local! {
     static RENDER_POOL: RefCell<Framebuffer> = const {
@@ -28,6 +57,19 @@ thread_local! {
             zbuf: Vec::new(),
         })
     };
+    static STUDIO_POOL: RefCell<StudioScratch> = const {
+        RefCell::new(StudioScratch {
+            shadow: shadow::ShadowMap::empty(),
+            opaque_rgb: Vec::new(),
+            opaque_z: Vec::new(),
+        })
+    };
+}
+
+struct StudioScratch {
+    shadow: shadow::ShadowMap,
+    opaque_rgb: Vec<u8>,
+    opaque_z: Vec<f32>,
 }
 
 struct Framebuffer {
@@ -1126,18 +1168,35 @@ fn render_views_to_png(
     size: usize,
     views: &[ViewSpec<'_>],
     options: PreviewOptions,
+    quality: RenderQuality,
 ) -> Result<Vec<u8>, String> {
-    render_framebuffer(mesh, size, size, views, options, None)
+    render_framebuffer(mesh, size, size, views, options, None, quality)
 }
 
 /// Render one explicitly framed view. The camera's vertical span or field of
 /// view stays fixed when the aspect ratio changes.
 pub fn render_camera_png_bytes(mesh: &PolyMesh, camera: &Camera) -> Result<Vec<u8>, String> {
+    render_camera_png_bytes_with_quality(mesh, camera, RenderQuality::Fast)
+}
+
+/// Render one explicitly framed view with the chosen [`RenderQuality`].
+pub fn render_camera_png_bytes_with_quality(
+    mesh: &PolyMesh,
+    camera: &Camera,
+    quality: RenderQuality,
+) -> Result<Vec<u8>, String> {
     let frame = Frame::new(camera, mesh)?;
     let clipped = frame.clip(mesh);
     let vp = (0, 0, camera.width as i32, camera.height as i32);
-    render_framebuffer(clipped.as_ref().unwrap_or(mesh), camera.width, camera.height,
-        &[("", frame.axes, vp)], PreviewOptions::default(), Some(&frame))
+    render_framebuffer(
+        clipped.as_ref().unwrap_or(mesh),
+        camera.width,
+        camera.height,
+        &[("", frame.axes, vp)],
+        PreviewOptions::default(),
+        Some(&frame),
+        quality,
+    )
 }
 
 fn render_framebuffer(
@@ -1147,9 +1206,29 @@ fn render_framebuffer(
     views: &[ViewSpec<'_>],
     options: PreviewOptions,
     frame: Option<&Frame>,
+    quality: RenderQuality,
+) -> Result<Vec<u8>, String> {
+    match quality {
+        RenderQuality::Fast => render_framebuffer_fast(mesh, width, height, views, options, frame),
+        RenderQuality::Studio => {
+            render_framebuffer_studio(mesh, width, height, views, options, frame)
+        }
+    }
+}
+
+fn render_framebuffer_fast(
+    mesh: &PolyMesh,
+    width: usize,
+    height: usize,
+    views: &[ViewSpec<'_>],
+    options: PreviewOptions,
+    frame: Option<&Frame>,
 ) -> Result<Vec<u8>, String> {
     if frame.is_none() && (mesh.faces.is_empty() || mesh.verts.is_empty()) {
         return Err("cannot render empty mesh".into());
+    }
+    if mesh.verts.iter().any(|p| !p.is_finite()) {
+        return Err("cannot render mesh with non-finite vertex coordinates".into());
     }
 
     // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face)
@@ -1319,13 +1398,27 @@ fn render_framebuffer(
             let ssao_vp = if let Some(frame) = frame {
                 for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
                     let [x, y, d] = frame.project(p);
-                    *dst = [x as f32, y as f32, frame.buffer_depth(d) as f32];
+                    let bd = frame.buffer_depth(d);
+                    let proj = [x as f32, y as f32, bd as f32];
+                    if !proj.iter().all(|v| v.is_finite()) {
+                        return Err("cannot render mesh with non-finite projected vertices".into());
+                    }
+                    *dst = proj;
                 }
                 *vp
             } else {
                 let vpw = (vp.2 - vp.0) as f64;
                 let vph = (vp.3 - vp.1) as f64;
                 let (u_min, u_max, v_min, v_max, d_min, d_max) = project_view_bounds(&mesh.verts, cam);
+                if !(u_min.is_finite()
+                    && u_max.is_finite()
+                    && v_min.is_finite()
+                    && v_max.is_finite()
+                    && d_min.is_finite()
+                    && d_max.is_finite())
+                {
+                    return Err("cannot render mesh with non-finite projected bounds".into());
+                }
                 let u_mid = 0.5 * (u_min + u_max);
                 let v_mid = 0.5 * (v_min + v_max);
                 let u_span = (u_max - u_min).max(1e-4);
@@ -1334,6 +1427,9 @@ fn render_framebuffer(
                 let inv_d_span = 1.0 / d_span;
                 let label_pad = if options.hide_labels { 0.0 } else { 22.0f64.min(vph * 0.12) };
                 let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
+                if !(scale.is_finite() && inv_d_span.is_finite()) {
+                    return Err("cannot render mesh with non-finite view scale".into());
+                }
                 let cx = vp.0 as f64 + 0.5 * vpw;
                 let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
 
@@ -1341,17 +1437,21 @@ fn render_framebuffer(
                     let sx = cx + (p.dot(cam.right) - u_mid) * scale;
                     let sy = cy - (p.dot(cam.up) - v_mid) * scale;
                     let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
-                    *dst = [sx as f32, sy as f32, sz as f32];
+                    let proj = [sx as f32, sy as f32, sz as f32];
+                    if !proj.iter().all(|v| v.is_finite()) {
+                        return Err("cannot render mesh with non-finite projected vertices".into());
+                    }
+                    *dst = proj;
                 }
 
                 // Tight screen bounds derived directly from projected extents (zero per-triangle overhead!)
                 let half_u = 0.5 * (u_max - u_min) * scale;
                 let half_v = 0.5 * (v_max - v_min) * scale;
                 (
-                    ((cx - half_u).floor() as i32 - 2).max(vp.0),
-                    ((cy - half_v).floor() as i32 - 2).max(vp.1),
-                    ((cx + half_u).ceil() as i32 + 2).min(vp.2),
-                    ((cy + half_v).ceil() as i32 + 2).min(vp.3),
+                    ((cx - half_u).floor() as i32).saturating_sub(2).clamp(vp.0, vp.2),
+                    ((cy - half_v).floor() as i32).saturating_sub(2).clamp(vp.1, vp.3),
+                    ((cx + half_u).ceil() as i32).saturating_add(2).clamp(vp.0, vp.2),
+                    ((cy + half_v).ceil() as i32).saturating_add(2).clamp(vp.1, vp.3),
                 )
             };
             let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
@@ -1495,6 +1595,1164 @@ fn render_framebuffer(
     })
 }
 
+/// Perspective-correct barycentric weight evaluator for `Studio` per-pixel shading and UV sampling.
+struct PerspectiveBary {
+    edges: [[f64; 3]; 3],
+}
+
+impl PerspectiveBary {
+    fn new(frame: &Frame, p: [[f32; 3]; 3], sign: f32) -> Option<Self> {
+        if !frame.perspective || (p[0][2] == p[1][2] && p[1][2] == p[2][2]) {
+            return None;
+        }
+        let edges = std::array::from_fn(|i| {
+            let [ax, ay, _] = p[(i + 1) % 3].map(f64::from);
+            let [bx, by, _] = p[(i + 2) % 3].map(f64::from);
+            let k = frame.reciprocal_distance(p[i][2]) * f64::from(sign);
+            [(ay - by) * k, (bx - ax) * k, (ax * by - ay * bx) * k]
+        });
+        Some(Self { edges })
+    }
+
+    #[inline]
+    fn weights(&self, x: usize, y: i32) -> [f64; 3] {
+        let xf = x as f64 + 0.5;
+        let yf = f64::from(y) + 0.5;
+        let [a, b, c] = self
+            .edges
+            .map(|[dx, dy, k]| (dx * xf + dy * yf + k).max(0.0));
+        let sum = a + b + c;
+        if sum > 0.0 {
+            let inv = 1.0 / sum;
+            [a * inv, b * inv, c * inv]
+        } else {
+            [1.0, 0.0, 0.0]
+        }
+    }
+}
+
+struct StudioTri {
+    verts: [usize; 3],
+    blend_slot: usize,
+    face_n: Vec3,
+    corner_n: [Vec3; 3],
+    is_smooth: bool,
+    base: [[f32; 3]; 3],
+    varying_base: bool,
+    uvs: [[f32; 2]; 3],
+    has_uvs: bool,
+    emissive: [f32; 3],
+    metallic: f32,
+    roughness: f32,
+    transmission: f32,
+    ior: f32,
+    alpha: f32,
+    raw_alpha: f32,
+    double_sided: bool,
+    base_tex: Option<usize>,
+    emissive_tex: Option<usize>,
+}
+
+struct StudioMatSlot {
+    base_tex: Option<usize>,
+    emissive_tex: Option<usize>,
+}
+
+#[inline]
+fn normalize_affine_bary(w1: f32, w2: f32) -> [f64; 3] {
+    let w0 = 1.0 - w1 - w2;
+    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+        [f64::from(w0), f64::from(w1), f64::from(w2)]
+    } else {
+        let a = f64::from(w0.max(0.0));
+        let b = f64::from(w1.max(0.0));
+        let c = f64::from(w2.max(0.0));
+        let sum = a + b + c;
+        if sum > 0.0 {
+            let inv = 1.0 / sum;
+            [a * inv, b * inv, c * inv]
+        } else {
+            [1.0, 0.0, 0.0]
+        }
+    }
+}
+
+/// Bilinearly sample an opaque RGB8 snapshot at continuous pixel coords `(sx, sy)` clamped to `vp`.
+#[inline]
+fn sample_opaque_bilinear(
+    opaque_rgb: &[u8],
+    w: usize,
+    vp: (i32, i32, i32, i32),
+    sx: f32,
+    sy: f32,
+) -> [f32; 3] {
+    let min_x = vp.0;
+    let max_x = vp.2 - 1;
+    let min_y = vp.1;
+    let max_y = vp.3 - 1;
+    let x0 = (sx.floor() as i32).clamp(min_x, max_x);
+    let y0 = (sy.floor() as i32).clamp(min_y, max_y);
+    let x1 = (x0 + 1).min(max_x);
+    let y1 = (y0 + 1).min(max_y);
+    let tx = (sx - x0 as f32).clamp(0.0, 1.0);
+    let ty = (sy - y0 as f32).clamp(0.0, 1.0);
+
+    let fetch = |x: i32, y: i32| -> [f32; 3] {
+        let idx = (y as usize * w + x as usize) * 3;
+        const INV_255: f32 = 1.0 / 255.0;
+        [
+            opaque_rgb[idx] as f32 * INV_255,
+            opaque_rgb[idx + 1] as f32 * INV_255,
+            opaque_rgb[idx + 2] as f32 * INV_255,
+        ]
+    };
+    let c00 = fetch(x0, y0);
+    let c10 = fetch(x1, y0);
+    let c01 = fetch(x0, y1);
+    let c11 = fetch(x1, y1);
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    [
+        c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
+        c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
+        c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
+    ]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Studio opaque software rasterizer taking geometry, shading rig, shadow map, textures, and viewport"
+)]
+fn raster_tri_studio_opaque(
+    fb: &mut Framebuffer,
+    frame: Option<&Frame>,
+    cam: &OrthoCam,
+    lights: &shading::StudioLights,
+    shadow: &shadow::ShadowMap,
+    textures: &[texture::DecodedTexture],
+    mesh_verts: &[Vec3],
+    proj_verts: &[[f32; 3]],
+    tri: &StudioTri,
+    back_facing: bool,
+    vp: (i32, i32, i32, i32),
+) {
+    let p_raw = tri.verts.map(|v| proj_verts[v]);
+    let order = raster_order(p_raw[0][2], p_raw[1][2], p_raw[2][2]);
+    let [p0, p1, p2] = order.map(|i| p_raw[i]);
+    let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+    let abs_area = area.abs();
+    if abs_area < 1e-4 {
+        return;
+    }
+
+    let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).max(vp.0);
+    let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).min(vp.2 - 1);
+    let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).max(vp.1);
+    let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).min(vp.3 - 1);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+
+    let sign = area.signum();
+    let inv_area_s = 1.0 / abs_area;
+    let e1_dx = (p2[1] - p0[1]) * sign;
+    let e1_dy = (p0[0] - p2[0]) * sign;
+    let e2_dx = (p0[1] - p1[1]) * sign;
+    let e2_dy = (p1[0] - p0[0]) * sign;
+
+    let dz_dw1 = (p1[2] - p0[2]) * inv_area_s;
+    let dz_dw2 = (p2[2] - p0[2]) * inv_area_s;
+    let dz_dx = e1_dx * dz_dw1 + e2_dx * dz_dw2;
+    let dz_dy = e1_dy * dz_dw1 + e2_dy * dz_dw2;
+
+    let dw1_dx = e1_dx * inv_area_s;
+    let dw1_dy = e1_dy * inv_area_s;
+    let dw2_dx = e2_dx * inv_area_s;
+    let dw2_dy = e2_dy * inv_area_s;
+
+    let px0 = x0 as f32 + 0.5;
+    let py0 = y0 as f32 + 0.5;
+    let w1_raw = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
+    let w2_raw = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
+    let mut z_row = p0[2] + w1_raw * dz_dw1 + w2_raw * dz_dw2;
+    let mut w1_row = w1_raw * inv_area_s;
+    let mut w2_row = w2_raw * inv_area_s;
+
+    let persp = frame.and_then(|f| PerspectiveBary::new(f, [p0, p1, p2], sign));
+    let eye_opt = frame.filter(|f| f.perspective).map(|f| f.eye);
+    let ortho_v = -cam.fwd;
+
+    let flip = if back_facing { -1.0 } else { 1.0 };
+    let face_n = tri.face_n * flip;
+    let wp = order.map(|i| mesh_verts[tri.verts[i]]);
+    let cn = order.map(|i| tri.corner_n[i] * flip);
+    let base = order.map(|i| tri.base[i]);
+    let uvs = order.map(|i| tri.uvs[i]);
+
+    let base_tex = if tri.has_uvs {
+        tri.base_tex.and_then(|i| textures.get(i))
+    } else {
+        None
+    };
+    let emissive_tex = if tri.has_uvs {
+        tri.emissive_tex.and_then(|i| textures.get(i))
+    } else {
+        None
+    };
+
+    let x0u = x0 as usize;
+    let x1u = x1 as usize;
+    let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
+        return;
+    };
+
+    for y in y0..=y1 {
+        if let Some((sx0, sx1)) = coverage.next_span(x0, x1) {
+            let (s0, s1) = (sx0 - x0u, sx1 - x0u);
+            let row = y as usize * fb.w;
+            let z_slice = &mut fb.zbuf[row + x0u..=row + x1u];
+            let rgb_slice = &mut fb.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
+
+            let mut z = z_row + s0 as f32 * dz_dx;
+            let mut w1 = w1_row + s0 as f32 * dw1_dx;
+            let mut w2 = w2_row + s0 as f32 * dw2_dx;
+
+            for (dx, z_slot) in z_slice.iter_mut().enumerate().take(s1 + 1).skip(s0) {
+                if z < *z_slot {
+                    *z_slot = z;
+                    let [bw0, bw1, bw2] = match &persp {
+                        Some(pb) => pb.weights(x0u + dx, y),
+                        None => normalize_affine_bary(w1, w2),
+                    };
+
+                    let world_pos = wp[0] * bw0 + wp[1] * bw1 + wp[2] * bw2;
+                    let n = if tri.is_smooth {
+                        let raw = cn[0] * bw0 + cn[1] * bw1 + cn[2] * bw2;
+                        if raw.len_sq() > 1e-12 {
+                            raw.normalized()
+                        } else {
+                            face_n
+                        }
+                    } else {
+                        face_n
+                    };
+
+                    let mut base_srgb = if tri.varying_base {
+                        let (f0, f1, f2) = (bw0 as f32, bw1 as f32, bw2 as f32);
+                        [
+                            base[0][0] * f0 + base[1][0] * f1 + base[2][0] * f2,
+                            base[0][1] * f0 + base[1][1] * f1 + base[2][1] * f2,
+                            base[0][2] * f0 + base[1][2] * f1 + base[2][2] * f2,
+                        ]
+                    } else {
+                        base[0]
+                    };
+
+                    let mut em_srgb = tri.emissive;
+                    if base_tex.is_some() || emissive_tex.is_some() {
+                        let (f0, f1, f2) = (bw0 as f32, bw1 as f32, bw2 as f32);
+                        let u = uvs[0][0] * f0 + uvs[1][0] * f1 + uvs[2][0] * f2;
+                        let v = uvs[0][1] * f0 + uvs[1][1] * f1 + uvs[2][1] * f2;
+                        if let Some(tex) = base_tex {
+                            let s = tex.sample_rgba(u, v);
+                            base_srgb[0] *= s[0];
+                            base_srgb[1] *= s[1];
+                            base_srgb[2] *= s[2];
+                        }
+                        if let Some(tex) = emissive_tex {
+                            let s = tex.sample_rgba(u, v);
+                            em_srgb[0] *= s[0];
+                            em_srgb[1] *= s[1];
+                            em_srgb[2] *= s[2];
+                        }
+                    }
+
+                    let shadow_vis = shadow.sample_pcf(world_pos, n, lights.key_dir);
+                    let view_dir = match eye_opt {
+                        Some(eye) => (eye - world_pos).normalized(),
+                        None => ortho_v,
+                    };
+                    let shaded = shading::shade_pbr_srgb255(
+                        base_srgb,
+                        em_srgb,
+                        tri.metallic,
+                        tri.roughness,
+                        n,
+                        view_dir,
+                        lights,
+                        shadow_vis,
+                    );
+                    let ci = dx * 3;
+                    rgb_slice[ci] = shaded[0].clamp(0.0, 255.0) as u8;
+                    rgb_slice[ci + 1] = shaded[1].clamp(0.0, 255.0) as u8;
+                    rgb_slice[ci + 2] = shaded[2].clamp(0.0, 255.0) as u8;
+                }
+                z += dz_dx;
+                w1 += dw1_dx;
+                w2 += dw2_dx;
+            }
+        }
+        z_row += dz_dy;
+        w1_row += dw1_dy;
+        w2_row += dw2_dy;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Studio translucent + SSR-Lite refraction rasterizer taking opaque snapshot, PBR rig, and viewport"
+)]
+fn raster_tri_studio_translucent(
+    fb: &mut Framebuffer,
+    opaque_rgb: &[u8],
+    opaque_z: &[f32],
+    frame: Option<&Frame>,
+    cam: &OrthoCam,
+    lights: &shading::StudioLights,
+    shadow: &shadow::ShadowMap,
+    textures: &[texture::DecodedTexture],
+    mesh_verts: &[Vec3],
+    proj_verts: &[[f32; 3]],
+    tri: &StudioTri,
+    back_facing: bool,
+    vp: (i32, i32, i32, i32),
+) {
+    let is_transmissive = tri.transmission > 1e-4 && !opaque_rgb.is_empty();
+    let eff_a = tri.alpha.clamp(0.0, 1.0);
+    if !is_transmissive && eff_a <= 1e-4 {
+        return;
+    }
+
+    let p_raw = tri.verts.map(|v| proj_verts[v]);
+    let order = raster_order(p_raw[0][2], p_raw[1][2], p_raw[2][2]);
+    let [p0, p1, p2] = order.map(|i| p_raw[i]);
+    let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+    let abs_area = area.abs();
+    if abs_area < 1e-4 {
+        return;
+    }
+
+    let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).max(vp.0);
+    let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).min(vp.2 - 1);
+    let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).max(vp.1);
+    let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).min(vp.3 - 1);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+
+    let sign = area.signum();
+    let inv_area_s = 1.0 / abs_area;
+    let e1_dx = (p2[1] - p0[1]) * sign;
+    let e1_dy = (p0[0] - p2[0]) * sign;
+    let e2_dx = (p0[1] - p1[1]) * sign;
+    let e2_dy = (p1[0] - p0[0]) * sign;
+
+    let dz_dw1 = (p1[2] - p0[2]) * inv_area_s;
+    let dz_dw2 = (p2[2] - p0[2]) * inv_area_s;
+    let dz_dx = e1_dx * dz_dw1 + e2_dx * dz_dw2;
+    let dz_dy = e1_dy * dz_dw1 + e2_dy * dz_dw2;
+
+    let dw1_dx = e1_dx * inv_area_s;
+    let dw1_dy = e1_dy * inv_area_s;
+    let dw2_dx = e2_dx * inv_area_s;
+    let dw2_dy = e2_dy * inv_area_s;
+
+    let px0 = x0 as f32 + 0.5;
+    let py0 = y0 as f32 + 0.5;
+    let w1_raw = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
+    let w2_raw = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
+    let mut z_row = p0[2] + w1_raw * dz_dw1 + w2_raw * dz_dw2;
+    let mut w1_row = w1_raw * inv_area_s;
+    let mut w2_row = w2_raw * inv_area_s;
+
+    let persp = frame.and_then(|f| PerspectiveBary::new(f, [p0, p1, p2], sign));
+    let eye_opt = frame.filter(|f| f.perspective).map(|f| f.eye);
+    let ortho_v = -cam.fwd;
+
+    let flip = if back_facing { -1.0 } else { 1.0 };
+    let face_n = tri.face_n * flip;
+    let wp = order.map(|i| mesh_verts[tri.verts[i]]);
+    let cn = order.map(|i| tri.corner_n[i] * flip);
+    let base = order.map(|i| tri.base[i]);
+    let uvs = order.map(|i| tri.uvs[i]);
+
+    let base_tex = if tri.has_uvs {
+        tri.base_tex.and_then(|i| textures.get(i))
+    } else {
+        None
+    };
+    let emissive_tex = if tri.has_uvs {
+        tri.emissive_tex.and_then(|i| textures.get(i))
+    } else {
+        None
+    };
+
+    let ior = tri.ior.clamp(1.0, 3.0);
+    let vp_min = (vp.2 - vp.0).min(vp.3 - vp.1).max(1) as f32;
+    let refract_strength = ((ior - 1.0) / ior).clamp(0.0, 0.75) * tri.transmission.clamp(0.0, 1.0);
+    let shift_scale = vp_min * 0.14 * refract_strength;
+
+    let fb_w = fb.w;
+    let x0u = x0 as usize;
+    let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
+        return;
+    };
+
+    for y in y0..=y1 {
+        if let Some((sx0, sx1)) = coverage.next_span(x0, x1) {
+            let (s0, s1) = (sx0 - x0u, sx1 - x0u);
+            let row = y as usize * fb_w;
+
+            let mut z = z_row + s0 as f32 * dz_dx;
+            let mut w1 = w1_row + s0 as f32 * dw1_dx;
+            let mut w2 = w2_row + s0 as f32 * dw2_dx;
+
+            for dx in s0..=s1 {
+                let px = x0u + dx;
+                let pi = row + px;
+                if z < fb.zbuf[pi] {
+                    let [bw0, bw1, bw2] = match &persp {
+                        Some(pb) => pb.weights(px, y),
+                        None => normalize_affine_bary(w1, w2),
+                    };
+
+                    let world_pos = wp[0] * bw0 + wp[1] * bw1 + wp[2] * bw2;
+                    let n = if tri.is_smooth {
+                        let raw = cn[0] * bw0 + cn[1] * bw1 + cn[2] * bw2;
+                        if raw.len_sq() > 1e-12 {
+                            raw.normalized()
+                        } else {
+                            face_n
+                        }
+                    } else {
+                        face_n
+                    };
+
+                    let mut base_srgb = if tri.varying_base {
+                        let (f0, f1, f2) = (bw0 as f32, bw1 as f32, bw2 as f32);
+                        [
+                            base[0][0] * f0 + base[1][0] * f1 + base[2][0] * f2,
+                            base[0][1] * f0 + base[1][1] * f1 + base[2][1] * f2,
+                            base[0][2] * f0 + base[1][2] * f1 + base[2][2] * f2,
+                        ]
+                    } else {
+                        base[0]
+                    };
+
+                    let mut em_srgb = tri.emissive;
+                    let mut tex_a = 1.0f32;
+                    if base_tex.is_some() || emissive_tex.is_some() {
+                        let (f0, f1, f2) = (bw0 as f32, bw1 as f32, bw2 as f32);
+                        let u = uvs[0][0] * f0 + uvs[1][0] * f1 + uvs[2][0] * f2;
+                        let v = uvs[0][1] * f0 + uvs[1][1] * f1 + uvs[2][1] * f2;
+                        if let Some(tex) = base_tex {
+                            let s = tex.sample_rgba(u, v);
+                            base_srgb[0] *= s[0];
+                            base_srgb[1] *= s[1];
+                            base_srgb[2] *= s[2];
+                            tex_a = s[3];
+                        }
+                        if let Some(tex) = emissive_tex {
+                            let s = tex.sample_rgba(u, v);
+                            em_srgb[0] *= s[0];
+                            em_srgb[1] *= s[1];
+                            em_srgb[2] *= s[2];
+                        }
+                    }
+
+                    let shadow_vis = shadow.sample_pcf(world_pos, n, lights.key_dir);
+                    let view_dir = match eye_opt {
+                        Some(eye) => (eye - world_pos).normalized(),
+                        None => ortho_v,
+                    };
+
+                    let ci = pi * 3;
+                    if is_transmissive {
+                        // Screen-space pseudo-refraction (SSR-Lite) offset by surface normal XY & IOR.
+                        let nx = n.dot(cam.right) as f32;
+                        let ny = -n.dot(cam.up) as f32;
+                        let mut sx = (px as f32 - nx * shift_scale)
+                            .clamp(vp.0 as f32, (vp.2 - 1) as f32);
+                        let mut sy = (y as f32 - ny * shift_scale)
+                            .clamp(vp.1 as f32, (vp.3 - 1) as f32);
+
+                        // Avoid sampling foreground opaque geometry that sits closer than the glass.
+                        let sxi = (sx.round() as i32).clamp(vp.0, vp.2 - 1) as usize;
+                        let syi = (sy.round() as i32).clamp(vp.1, vp.3 - 1) as usize;
+                        if opaque_z[syi * fb_w + sxi] < z - 1e-3 {
+                            sx = px as f32;
+                            sy = y as f32;
+                        }
+
+                        let bg_srgb = sample_opaque_bilinear(opaque_rgb, fb_w, vp, sx, sy);
+                        let (out_srgb255, fresnel) = shading::shade_transmissive_srgb255(
+                            bg_srgb,
+                            base_srgb,
+                            em_srgb,
+                            tri.metallic,
+                            tri.roughness,
+                            tri.transmission,
+                            ior,
+                            n,
+                            view_dir,
+                            lights,
+                            shadow_vis,
+                        );
+                        let comp_a = (tri.raw_alpha * tex_a).clamp(0.0, 1.0);
+                        if comp_a >= 0.999 {
+                            fb.rgb[ci] = out_srgb255[0].clamp(0.0, 255.0) as u8;
+                            fb.rgb[ci + 1] = out_srgb255[1].clamp(0.0, 255.0) as u8;
+                            fb.rgb[ci + 2] = out_srgb255[2].clamp(0.0, 255.0) as u8;
+                            if let Some(dst_a) = fb.alpha.get_mut(pi) {
+                                if opaque_z[pi] < 2.0 {
+                                    *dst_a = 255;
+                                } else {
+                                    let glass_a = (eff_a * tex_a).max(fresnel).clamp(0.0, 1.0);
+                                    let behind = (*dst_a as f32 / 255.0) * (1.0 - glass_a);
+                                    *dst_a = ((glass_a + behind) * 255.0).round() as u8;
+                                }
+                            }
+                        } else if comp_a > 1e-4 {
+                            blend_pixel(
+                                &mut fb.rgb[ci..ci + 3],
+                                fb.alpha.get_mut(pi),
+                                out_srgb255,
+                                comp_a,
+                            );
+                        }
+                    } else {
+                        let a = (eff_a * tex_a).clamp(0.0, 1.0);
+                        if a > 1e-4 {
+                            let shaded = shading::shade_pbr_srgb255(
+                                base_srgb,
+                                em_srgb,
+                                tri.metallic,
+                                tri.roughness,
+                                n,
+                                view_dir,
+                                lights,
+                                shadow_vis,
+                            );
+                            blend_pixel(
+                                &mut fb.rgb[ci..ci + 3],
+                                fb.alpha.get_mut(pi),
+                                shaded,
+                                a,
+                            );
+                        }
+                    }
+                }
+                z += dz_dx;
+                w1 += dw1_dx;
+                w2 += dw2_dx;
+            }
+        }
+        z_row += dz_dy;
+        w1_row += dw1_dy;
+        w2_row += dw2_dy;
+    }
+}
+
+#[inline]
+fn finite_clamp_f32(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+#[inline]
+fn hash_bytes_fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn render_framebuffer_studio(
+    mesh: &PolyMesh,
+    width: usize,
+    height: usize,
+    views: &[ViewSpec<'_>],
+    options: PreviewOptions,
+    frame: Option<&Frame>,
+) -> Result<Vec<u8>, String> {
+    if frame.is_none() && (mesh.faces.is_empty() || mesh.verts.is_empty()) {
+        return Err("cannot render empty mesh".into());
+    }
+    if mesh.verts.iter().any(|p| !p.is_finite()) {
+        return Err("cannot render mesh with non-finite vertex coordinates".into());
+    }
+
+    // Only decode textures referenced by faces that actually carry corner UVs.
+    let mut need_base_tex = vec![false; mesh.materials.len()];
+    let mut need_emissive_tex = vec![false; mesh.materials.len()];
+    for f in &mesh.faces {
+        if !f.uvs.is_empty() && f.uvs.len() == f.verts.len() {
+            let mid = f.mat_id as usize;
+            if let Some(mat) = mesh.materials.get(mid) {
+                if mat.base_color_tex.is_some() {
+                    need_base_tex[mid] = true;
+                }
+                if mat.emissive_tex.is_some() {
+                    need_emissive_tex[mid] = true;
+                }
+            }
+        }
+    }
+
+    // Decode referenced PNG textures once per unique image content, sharing Arc<DecodedImage>
+    // across materials and samplers under a hard per-scene decoded byte budget.
+    type CachedDecoded = Option<std::sync::Arc<texture::DecodedImage>>;
+    type ContentBucket = Vec<(std::sync::Arc<[u8]>, CachedDecoded)>;
+    let mut decoded_textures: Vec<texture::DecodedTexture> = Vec::new();
+    let mut ptr_image_cache: std::collections::HashMap<(usize, usize), CachedDecoded> =
+        std::collections::HashMap::new();
+    let mut content_image_cache: std::collections::HashMap<u64, ContentBucket> =
+        std::collections::HashMap::new();
+    let mut slot_cache: std::collections::HashMap<(usize, [u16; 4]), usize> =
+        std::collections::HashMap::new();
+    let mut remaining_tex_budget = texture::MAX_SCENE_TEXTURE_BYTES;
+
+    let mut decode_slot = |tex_opt: Option<&crate::mesh::Texture>, needed: bool| -> Option<usize> {
+        if !needed {
+            return None;
+        }
+        let tex = tex_opt?;
+        let ptr_key = (tex.data.as_ptr() as usize, tex.data.len());
+        let shared_img = if let Some(cached) = ptr_image_cache.get(&ptr_key) {
+            cached.as_ref().map(std::sync::Arc::clone)
+        } else {
+            let hash = hash_bytes_fnv1a(&tex.data);
+            let bucket = content_image_cache.entry(hash).or_default();
+            let resolved = if let Some((_, existing)) =
+                bucket.iter().find(|(raw, _)| **raw == *tex.data)
+            {
+                existing.as_ref().map(std::sync::Arc::clone)
+            } else {
+                let decoded = if texture::DecodedTexture::is_png(tex) {
+                    texture::decode_png_with_budget(&tex.data, remaining_tex_budget)
+                        .ok()
+                        .map(|img| {
+                            remaining_tex_budget =
+                                remaining_tex_budget.saturating_sub(img.rgba.len());
+                            std::sync::Arc::new(img)
+                        })
+                } else {
+                    None
+                };
+                bucket.push((
+                    std::sync::Arc::clone(&tex.data),
+                    decoded.as_ref().map(std::sync::Arc::clone),
+                ));
+                decoded
+            };
+            ptr_image_cache.insert(ptr_key, resolved.as_ref().map(std::sync::Arc::clone));
+            resolved
+        }?;
+
+        let slot_key = (std::sync::Arc::as_ptr(&shared_img) as usize, tex.sampler);
+        if let Some(&idx) = slot_cache.get(&slot_key) {
+            return Some(idx);
+        }
+        let idx = decoded_textures.len();
+        decoded_textures.push(texture::DecodedTexture::from_decoded_image(
+            shared_img,
+            tex.sampler,
+        ));
+        slot_cache.insert(slot_key, idx);
+        Some(idx)
+    };
+    let mat_slots: Vec<StudioMatSlot> = mesh
+        .materials
+        .iter()
+        .enumerate()
+        .map(|(mi, m)| StudioMatSlot {
+            base_tex: decode_slot(m.base_color_tex.as_ref(), need_base_tex[mi]),
+            emissive_tex: decode_slot(m.emissive_tex.as_ref(), need_emissive_tex[mi]),
+        })
+        .collect();
+
+    let corner_normals = if mesh.smooth_angle_deg.is_some() {
+        Some(mesh.compute_corner_normals_flat())
+    } else {
+        None
+    };
+
+    let mut tris: Vec<StudioTri> = Vec::with_capacity(mesh.faces.len() * 2);
+    let mut opaque_shadow_tris: Vec<[usize; 3]> = Vec::with_capacity(mesh.faces.len() * 2);
+    let mut translucent_faces = Vec::new();
+    let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
+    let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
+
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = mesh.face_normal(fi);
+        face_normals.push(n);
+        let material = mesh.materials.get(f.mat_id as usize);
+        let slot = mat_slots.get(f.mat_id as usize);
+        let (
+            base_rgb,
+            emissive_rgb,
+            metallic,
+            roughness,
+            transmission,
+            ior,
+            mut alpha,
+            mut raw_alpha,
+            double_sided,
+            base_tex,
+            emissive_tex,
+        ) = if let Some(mat) = material {
+            let raw_a = finite_clamp_f32(mat.color[3], 0.0, 1.0, 1.0);
+            let trans = finite_clamp_f32(mat.transmission, 0.0, 1.0, 0.0);
+            let eff_a = if trans > 1e-4 && raw_a >= 0.995 {
+                (1.0 - 0.72 * trans).clamp(0.12, 0.95)
+            } else {
+                raw_a
+            };
+            let em_s = if mat.emissive_strength.is_nan() || mat.emissive_strength <= 0.0 {
+                0.0
+            } else {
+                mat.emissive_strength.min(1e6)
+            };
+            let em_chan = |c: f32| -> f32 {
+                if c.is_nan() || c <= 0.0 || em_s <= 0.0 {
+                    0.0
+                } else {
+                    (c.min(1e6) * em_s).min(1e6)
+                }
+            };
+            (
+                [
+                    finite_clamp_f32(mat.color[0], 0.0, 1.0, 0.78),
+                    finite_clamp_f32(mat.color[1], 0.0, 1.0, 0.80),
+                    finite_clamp_f32(mat.color[2], 0.0, 1.0, 0.84),
+                ],
+                [
+                    em_chan(mat.emissive[0]),
+                    em_chan(mat.emissive[1]),
+                    em_chan(mat.emissive[2]),
+                ],
+                finite_clamp_f32(mat.metallic, 0.0, 1.0, 0.0),
+                finite_clamp_f32(mat.roughness, 0.04, 1.0, 0.55),
+                trans,
+                finite_clamp_f32(mat.ior, 1.0, 3.0, 1.5),
+                eff_a,
+                raw_a,
+                mat.double_sided,
+                slot.and_then(|s| s.base_tex),
+                slot.and_then(|s| s.emissive_tex),
+            )
+        } else {
+            (
+                [0.66, 0.75, 0.86],
+                [0.0, 0.0, 0.0],
+                0.0,
+                0.55,
+                0.0,
+                1.5,
+                1.0,
+                1.0,
+                false,
+                None,
+                None,
+            )
+        };
+
+        let has_mat = material.is_some();
+        let has_colors = !f.colors.is_empty() && f.colors.len() == f.verts.len();
+        let has_uvs = !f.uvs.is_empty() && f.uvs.len() == f.verts.len();
+        if has_colors {
+            let inv_n = 1.0 / (f.colors.len() as f32);
+            let avg_a = f
+                .colors
+                .iter()
+                .map(|c| finite_clamp_f32(c[3], 0.0, 1.0, 1.0) * inv_n)
+                .sum::<f32>();
+            alpha = if has_mat {
+                (alpha * avg_a).clamp(0.0, 1.0)
+            } else {
+                avg_a
+            };
+            raw_alpha = if has_mat {
+                (raw_alpha * avg_a).clamp(0.0, 1.0)
+            } else {
+                avg_a
+            };
+        }
+
+        let corner_rgb = |ci: usize| {
+            if !has_colors {
+                return base_rgb;
+            }
+            let c = f.colors[ci].map(|v| finite_clamp_f32(v, 0.0, 1.0, 0.0));
+            if has_mat {
+                [base_rgb[0] * c[0], base_rgb[1] * c[1], base_rgb[2] * c[2]]
+            } else {
+                [c[0], c[1], c[2]]
+            }
+        };
+
+        let is_trans = alpha < 0.995;
+        let nv_f = f.verts.len();
+        if !is_trans {
+            for i in 0..nv_f {
+                let u = f.verts[i];
+                let v = f.verts[(i + 1) % nv_f];
+                if u != v {
+                    let (lo, hi) = if u < v {
+                        (u as u64, v as u64)
+                    } else {
+                        (v as u64, u as u64)
+                    };
+                    edge_runs.push(((lo << 32) | hi, fi as u32));
+                }
+            }
+        }
+        if n.len_sq() <= 1e-18 {
+            continue;
+        }
+        let blend_slot = translucent_faces.len();
+        if is_trans {
+            translucent_faces.push(fi);
+        }
+
+        let need_corners = has_colors
+            || corner_normals.is_some()
+            || (has_uvs && (base_tex.is_some() || emissive_tex.is_some()));
+        if need_corners {
+            let normals = corner_normals
+                .as_ref()
+                .map(|(all, offsets)| &all[offsets[fi]..offsets[fi + 1]]);
+            for corners in mesh.triangulate_face_corners(fi) {
+                let verts = corners.map(|i| f.verts[i]);
+                if !is_trans {
+                    opaque_shadow_tris.push(verts);
+                }
+                let [n0, n1, n2] = normals.map_or([n; 3], |cn| corners.map(|i| cn[i]));
+                let is_smooth = (n0 - n1).len_sq() > 1e-6
+                    || (n0 - n2).len_sq() > 1e-6
+                    || (n0 - n).len_sq() > 1e-6;
+                let base = corners.map(corner_rgb);
+                let varying_base = base[0] != base[1] || base[1] != base[2];
+                let uvs = if has_uvs {
+                    corners.map(|i| f.uvs[i])
+                } else {
+                    [[0.0; 2]; 3]
+                };
+                tris.push(StudioTri {
+                    verts,
+                    blend_slot,
+                    face_n: n,
+                    corner_n: [n0, n1, n2],
+                    is_smooth,
+                    base,
+                    varying_base,
+                    uvs,
+                    has_uvs,
+                    emissive: emissive_rgb,
+                    metallic,
+                    roughness,
+                    transmission,
+                    ior,
+                    alpha,
+                    raw_alpha,
+                    double_sided,
+                    base_tex,
+                    emissive_tex,
+                });
+            }
+        } else {
+            for verts in mesh.triangulate_face(fi) {
+                if !is_trans {
+                    opaque_shadow_tris.push(verts);
+                }
+                tris.push(StudioTri {
+                    verts,
+                    blend_slot,
+                    face_n: n,
+                    corner_n: [n, n, n],
+                    is_smooth: false,
+                    base: [base_rgb; 3],
+                    varying_base: false,
+                    uvs: [[0.0; 2]; 3],
+                    has_uvs: false,
+                    emissive: emissive_rgb,
+                    metallic,
+                    roughness,
+                    transmission,
+                    ior,
+                    alpha,
+                    raw_alpha,
+                    double_sided,
+                    base_tex,
+                    emissive_tex,
+                });
+            }
+        }
+    }
+
+    let blend_faces = blend::prepare(mesh, &face_normals, &translucent_faces);
+
+    edge_runs.sort_unstable_by_key(|&(k, _)| k);
+    let edge_angle_deg = mesh
+        .smooth_angle_deg
+        .map(|a| a.clamp(22.0, 89.0))
+        .unwrap_or(22.0);
+    let cos_thresh = edge_angle_deg.to_radians().cos();
+    let mut feature_edges: Vec<(usize, usize)> = Vec::new();
+    let mut ei = 0usize;
+    while ei < edge_runs.len() {
+        let key = edge_runs[ei].0;
+        let mut ej = ei + 1;
+        while ej < edge_runs.len() && edge_runs[ej].0 == key {
+            ej += 1;
+        }
+        let is_sharp = if ej - ei != 2 {
+            true
+        } else {
+            let n0 = face_normals[edge_runs[ei].1 as usize];
+            let n1 = face_normals[edge_runs[ei + 1].1 as usize];
+            n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < cos_thresh
+        };
+        if is_sharp {
+            feature_edges.push(((key >> 32) as usize, (key & 0xFFFF_FFFF) as usize));
+        }
+        ei = ej;
+    }
+
+    let mut proj_verts: Vec<[f32; 3]> = vec![[0.0; 3]; mesh.verts.len()];
+
+    RENDER_POOL.with(|pool| {
+        STUDIO_POOL.with(|spool| {
+            let mut fb = pool.borrow_mut();
+            let mut studio = spool.borrow_mut();
+            fb.reset(width, height);
+            fb.alpha.clear();
+            if options.transparent {
+                fb.alpha.resize(width * height, 0);
+            }
+
+            for (label, cam, vp) in views {
+                let ssao_vp = if let Some(frame) = frame {
+                    for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
+                        let [x, y, d] = frame.project(p);
+                        let bd = frame.buffer_depth(d);
+                        let proj = [x as f32, y as f32, bd as f32];
+                        if !proj.iter().all(|v| v.is_finite()) {
+                            return Err(
+                                "cannot render mesh with non-finite projected vertices".into(),
+                            );
+                        }
+                        *dst = proj;
+                    }
+                    *vp
+                } else {
+                    let vpw = (vp.2 - vp.0) as f64;
+                    let vph = (vp.3 - vp.1) as f64;
+                    let (u_min, u_max, v_min, v_max, d_min, d_max) =
+                        project_view_bounds(&mesh.verts, cam);
+                    if !(u_min.is_finite()
+                        && u_max.is_finite()
+                        && v_min.is_finite()
+                        && v_max.is_finite()
+                        && d_min.is_finite()
+                        && d_max.is_finite())
+                    {
+                        return Err("cannot render mesh with non-finite projected bounds".into());
+                    }
+                    let u_mid = 0.5 * (u_min + u_max);
+                    let v_mid = 0.5 * (v_min + v_max);
+                    let u_span = (u_max - u_min).max(1e-4);
+                    let v_span = (v_max - v_min).max(1e-4);
+                    let d_span = (d_max - d_min).max(1e-4);
+                    let inv_d_span = 1.0 / d_span;
+                    let label_pad = if options.hide_labels {
+                        0.0
+                    } else {
+                        22.0f64.min(vph * 0.12)
+                    };
+                    let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
+                    if !(scale.is_finite() && inv_d_span.is_finite()) {
+                        return Err("cannot render mesh with non-finite view scale".into());
+                    }
+                    let cx = vp.0 as f64 + 0.5 * vpw;
+                    let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
+
+                    for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
+                        let sx = cx + (p.dot(cam.right) - u_mid) * scale;
+                        let sy = cy - (p.dot(cam.up) - v_mid) * scale;
+                        let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
+                        let proj = [sx as f32, sy as f32, sz as f32];
+                        if !proj.iter().all(|v| v.is_finite()) {
+                            return Err(
+                                "cannot render mesh with non-finite projected vertices".into(),
+                            );
+                        }
+                        *dst = proj;
+                    }
+
+                    let half_u = 0.5 * (u_max - u_min) * scale;
+                    let half_v = 0.5 * (v_max - v_min) * scale;
+                    (
+                        ((cx - half_u).floor() as i32)
+                            .saturating_sub(2)
+                            .clamp(vp.0, vp.2),
+                        ((cy - half_v).floor() as i32)
+                            .saturating_sub(2)
+                            .clamp(vp.1, vp.3),
+                        ((cx + half_u).ceil() as i32)
+                            .saturating_add(2)
+                            .clamp(vp.0, vp.2),
+                        ((cy + half_v).ceil() as i32)
+                            .saturating_add(2)
+                            .clamp(vp.1, vp.3),
+                    )
+                };
+
+                let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
+                let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
+                let lights = shading::StudioLights::from_camera(cam, key_dir, fill_dir);
+
+                // 512x512 directional shadow map from the primary key light.
+                studio
+                    .shadow
+                    .build(&mesh.verts, &opaque_shadow_tris, key_dir);
+
+                let depths = blend::depths(mesh, &blend_faces, &proj_verts);
+                let mut opaque_visible: Vec<(f32, usize, bool)> = Vec::with_capacity(tris.len());
+                let mut translucent_indices: Vec<(f32, usize, usize, bool)> = Vec::new();
+                for (ti, t) in tris.iter().enumerate() {
+                    let view_dir = match frame {
+                        Some(f) if f.perspective => (mesh.verts[t.verts[0]] - f.eye).normalized(),
+                        _ => cam.fwd,
+                    };
+                    let back_facing = t.face_n.dot(view_dir) > 0.05;
+                    if back_facing && !t.double_sided {
+                        continue;
+                    }
+                    if t.alpha < 0.995 {
+                        let group = blend_faces[t.blend_slot].group;
+                        translucent_indices.push((depths[group] as f32, group, ti, back_facing));
+                    } else {
+                        let z_avg = (proj_verts[t.verts[0]][2]
+                            + proj_verts[t.verts[1]][2]
+                            + proj_verts[t.verts[2]][2])
+                            * (1.0 / 3.0);
+                        opaque_visible.push((z_avg, ti, back_facing));
+                    }
+                }
+
+                // Front-to-back sort improves early-Z rejection before per-pixel PBR + PCF.
+                opaque_visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+                for &(_, ti, back_facing) in &opaque_visible {
+                    raster_tri_studio_opaque(
+                        &mut fb,
+                        frame,
+                        cam,
+                        &lights,
+                        &studio.shadow,
+                        &decoded_textures,
+                        &mesh.verts,
+                        &proj_verts,
+                        &tris[ti],
+                        back_facing,
+                        *vp,
+                    );
+                }
+
+                if options.transparent {
+                    let Framebuffer { alpha, zbuf, .. } = &mut *fb;
+                    for y in vp.1 as usize..vp.3 as usize {
+                        let row = y * width + vp.0 as usize..y * width + vp.2 as usize;
+                        for (a, &z) in alpha[row.clone()].iter_mut().zip(&zbuf[row]) {
+                            *a = if z < 2.0 { 255 } else { 0 };
+                        }
+                    }
+                }
+
+                let infinity_depth = frame
+                    .filter(|f| f.perspective)
+                    .map(|f| f.buffer_depth(f64::INFINITY) as f32);
+                for &(a, b) in &feature_edges {
+                    fb.draw_line_z(
+                        proj_verts[a],
+                        proj_verts[b],
+                        [32, 42, 58],
+                        infinity_depth,
+                        *vp,
+                    );
+                }
+
+                apply_ssao_and_silhouettes(&mut fb, ssao_vp);
+
+                if !translucent_indices.is_empty() {
+                    let any_transmissive = translucent_indices
+                        .iter()
+                        .any(|&(_, _, ti, _)| tris[ti].transmission > 1e-4);
+                    if any_transmissive {
+                        studio.opaque_rgb.resize(fb.rgb.len(), 0);
+                        studio.opaque_rgb.copy_from_slice(&fb.rgb);
+                        studio.opaque_z.resize(fb.zbuf.len(), 2.0);
+                        studio.opaque_z.copy_from_slice(&fb.zbuf);
+                    }
+                    translucent_indices.sort_unstable_by(|a, b| {
+                        b.0.total_cmp(&a.0)
+                            .then_with(|| a.1.cmp(&b.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    for &(_, _, ti, back_facing) in &translucent_indices {
+                        raster_tri_studio_translucent(
+                            &mut fb,
+                            if any_transmissive {
+                                &studio.opaque_rgb
+                            } else {
+                                &[]
+                            },
+                            if any_transmissive {
+                                &studio.opaque_z
+                            } else {
+                                &[]
+                            },
+                            frame,
+                            cam,
+                            &lights,
+                            &studio.shadow,
+                            &decoded_textures,
+                            &mesh.verts,
+                            &proj_verts,
+                            &tris[ti],
+                            back_facing,
+                            *vp,
+                        );
+                    }
+                }
+
+                if !options.hide_labels {
+                    fb.draw_label(vp.0 + 8, vp.1 + 8, label);
+                }
+            }
+
+            if views.len() > 1 && !options.hide_labels {
+                for x in 0..width as i32 {
+                    fb.set_px(x, (height / 2) as i32, 196, 204, 218);
+                }
+                for y in 0..height as i32 {
+                    fb.set_px((width / 2) as i32, y, 196, 204, 218);
+                }
+            }
+
+            Ok(encode_png(&fb))
+        })
+    })
+}
+
 /// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.
 /// `size` is the total square width & height in pixels (e.g. `512` -> four 256x256 views).
 pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), String> {
@@ -1524,11 +2782,25 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
     render_view_png_with_options(mesh, size, "quad", PreviewOptions::default())
 }
 
-fn render_quad(mesh: &PolyMesh, size: usize, options: PreviewOptions) -> Result<Vec<u8>, String> {
+/// Render a 2x2 contact sheet directly to PNG bytes with the chosen [`RenderQuality`].
+pub fn render_quad_png_bytes_with_quality(
+    mesh: &PolyMesh,
+    size: usize,
+    quality: RenderQuality,
+) -> Result<Vec<u8>, String> {
+    render_view_png_bytes_with_quality(mesh, size, "quad", PreviewOptions::default(), quality)
+}
+
+fn render_quad(
+    mesh: &PolyMesh,
+    size: usize,
+    options: PreviewOptions,
+    quality: RenderQuality,
+) -> Result<Vec<u8>, String> {
     let bb = mesh.aabb();
     let extents = if bb.is_valid() { bb.size() } else { Vec3::ZERO };
     let views = quad_view_specs(extents, size);
-    render_views_to_png(mesh, size, &views, options)
+    render_views_to_png(mesh, size, &views, options, quality)
 }
 
 /// The four quad panels for a part with `extents`, at total `size` pixels:
@@ -1588,52 +2860,69 @@ pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: &str) -> Result
     render_view_png_with_options(mesh, size, view, PreviewOptions::default())
 }
 
-/// Render a named PNG preview with explicit background and label settings.
+/// Render a named PNG preview with explicit background and label settings (default `Fast` quality).
 pub fn render_view_png_with_options(
     mesh: &PolyMesh,
     size: usize,
     view: &str,
     options: PreviewOptions,
 ) -> Result<Vec<u8>, String> {
+    render_view_png_bytes_with_quality(mesh, size, view, options, RenderQuality::Fast)
+}
+
+/// Render a named PNG preview with explicit [`PreviewOptions`] and [`RenderQuality`].
+pub fn render_view_png_bytes_with_quality(
+    mesh: &PolyMesh,
+    size: usize,
+    view: &str,
+    options: PreviewOptions,
+    quality: RenderQuality,
+) -> Result<Vec<u8>, String> {
     let size = size.clamp(128, 2048);
     let vp = (0, 0, size as i32, size as i32);
     match view.to_ascii_lowercase().as_str() {
-        "quad" | "all" => render_quad(mesh, size, options),
+        "quad" | "all" => render_quad(mesh, size, options, quality),
         "front" | "f" => render_views_to_png(
             mesh,
             size,
             &[("FRONT", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), vp)],
             options,
+            quality,
         ),
         "back" | "b" => render_views_to_png(
             mesh,
             size,
             &[("BACK", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), vp)],
             options,
+            quality,
         ),
         "right" | "r" => render_views_to_png(
             mesh,
             size,
             &[("RIGHT", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), vp)],
             options,
+            quality,
         ),
         "left" | "l" => render_views_to_png(
             mesh,
             size,
             &[("LEFT", OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z), vp)],
             options,
+            quality,
         ),
         "top" | "t" => render_views_to_png(
             mesh,
             size,
             &[("TOP", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), vp)],
             options,
+            quality,
         ),
         "iso" | "hero" => render_views_to_png(
             mesh,
             size,
             &[("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), vp)],
             options,
+            quality,
         ),
         other => Err(format!(
             "unknown render view '{other}' (expected quad|front|back|right|left|top|iso)"
@@ -1643,7 +2932,25 @@ pub fn render_view_png_with_options(
 
 /// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) to a PNG file.
 pub fn render_view_png(mesh: &PolyMesh, path: &Path, size: usize, view: &str) -> Result<(), String> {
-    let bytes = render_view_png_bytes(mesh, size, view)?;
+    render_view_png_with_quality(mesh, path, size, view, RenderQuality::Fast)
+}
+
+/// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) to a PNG file
+/// using the requested [`RenderQuality`].
+pub fn render_view_png_with_quality(
+    mesh: &PolyMesh,
+    path: &Path,
+    size: usize,
+    view: &str,
+    quality: RenderQuality,
+) -> Result<(), String> {
+    let bytes = render_view_png_bytes_with_quality(
+        mesh,
+        size,
+        view,
+        PreviewOptions::default(),
+        quality,
+    )?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
     w.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -1652,13 +2959,22 @@ pub fn render_view_png(mesh: &PolyMesh, path: &Path, size: usize, view: &str) ->
 
 /// Fast 4-wide SIMD screen-space ambient occlusion (cavity darkening) + outer/step depth silhouette pass.
 fn apply_ssao_and_silhouettes(fb: &mut Framebuffer, vp: (i32, i32, i32, i32)) {
-    let x0 = (vp.0 + 1).max(1) as usize;
-    let x1 = (vp.2 - 1).min(fb.w as i32 - 1) as usize;
-    let y0 = (vp.1 + 1).max(1) as usize;
-    let y1 = (vp.3 - 1).min(fb.h as i32 - 1) as usize;
-    if x0 >= x1 || y0 >= y1 {
+    if fb.w < 3 || fb.h < 3 || fb.zbuf.len() < fb.w * fb.h || fb.rgb.len() < fb.w * fb.h * 3 {
         return;
     }
+    let max_x = (fb.w - 1).min(i32::MAX as usize) as i32;
+    let max_y = (fb.h - 1).min(i32::MAX as usize) as i32;
+    let x0_i = vp.0.saturating_add(1).clamp(1, max_x);
+    let x1_i = vp.2.saturating_sub(1).clamp(0, max_x);
+    let y0_i = vp.1.saturating_add(1).clamp(1, max_y);
+    let y1_i = vp.3.saturating_sub(1).clamp(0, max_y);
+    if x0_i >= x1_i || y0_i >= y1_i {
+        return;
+    }
+    let x0 = x0_i as usize;
+    let x1 = x1_i as usize;
+    let y0 = y0_i as usize;
+    let y1 = y1_i as usize;
     let w = fb.w;
     let zbuf = &fb.zbuf;
     let v_1_5 = F32x4::splat(1.5);
