@@ -43,6 +43,10 @@ pub enum SceneError {
     OpFailed(String),
     #[error("invariant violation on '{part}': {reason} (auto-rolled back)")]
     InvariantViolation { part: String, reason: String },
+    #[error("invalid macro: {0}")]
+    InvalidMacro(String),
+    #[error("macro limit: {0}")]
+    MacroLimit(String),
 }
 
 #[derive(Debug)]
@@ -142,6 +146,62 @@ impl ContactMesh<'_> {
     }
 }
 
+/// Limits on persisted macros, so a long session cannot grow macro storage without bound.
+pub const MAX_STORED_MACROS: usize = 256;
+pub const MAX_STORED_MACRO_BYTES: usize = 8 * 1024;
+pub const MAX_STORED_MACRO_TOTAL_BYTES: usize = 256 * 1024;
+pub const MAX_STORED_MACRO_LINE: usize = u32::MAX as usize;
+
+/// Longest macro name `Scene::set_macro` accepts, in bytes.
+pub const MAX_STORED_MACRO_NAME_BYTES: usize = 64;
+
+/// The name a `def NAME(...)` source declares, or `None` when the source does not start with that header.
+fn declared_macro_name(source: &str) -> Option<&str> {
+    let rest = source.strip_prefix("def")?;
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let ident = &rest[..end];
+    let after = rest[end..].trim_start_matches([' ', '\t']);
+    let starts_ok = ident.chars().next().is_some_and(|c| !c.is_ascii_digit());
+    (starts_ok && after.starts_with('(')).then_some(ident)
+}
+
+/// True when `source` holds one statement: no `;` and no bare line break outside string literals.
+/// Continuation lines (`\` at the end of a line) are allowed, since `render_tokens` emits them.
+fn is_single_statement(source: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut prev = '\0';
+    for c in source.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                ';' => return false,
+                '\n' if prev != '\\' => return false,
+                _ => {}
+            },
+        }
+        prev = c;
+    }
+    true
+}
+
+/// A persisted `Sculta-Pipe` macro (`def name(...) = ...`). Stored as canonical source text so
+/// `sculta-core` never depends on the language crate; `sculta-lang` re-parses it on each eval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMacro {
+    /// Canonical `def name(params) = body` statement text.
+    pub source: String,
+    /// Source line of the `def` keyword, so re-parsed errors keep pointing at the original script.
+    pub line: usize,
+}
+
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
     boolean_approximate: bool,
@@ -151,6 +211,7 @@ struct SceneSnapshot {
     group_frames: Arc<crate::import::GroupFrames>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
+    macros: BTreeMap<String, Arc<StoredMacro>>,
     consumed_operands: BTreeSet<String>,
     part_order: Vec<String>,
     op_counter: u32,
@@ -198,6 +259,7 @@ pub struct Scene {
     group_frames: Arc<crate::import::GroupFrames>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
+    macros: BTreeMap<String, Arc<StoredMacro>>,
     consumed_operands: BTreeSet<String>,
     /// Live part names in assignment order, newest last.
     part_order: Vec<String>,
@@ -250,6 +312,7 @@ impl Scene {
             group_frames: Arc::default(),
             instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
+            macros: BTreeMap::new(),
             consumed_operands: BTreeSet::new(),
             part_order: Vec::new(),
             history: Box::new(SceneHistory::default()),
@@ -366,6 +429,89 @@ impl Scene {
     /// Borrow all persisted scalar variables on the scene.
     pub fn scalars(&self) -> &BTreeMap<String, f64> {
         &self.scalars
+    }
+
+    /// Persist a macro definition (participates in checkpoints, rollbacks, and undo like scalars).
+    /// Rejects names that are not persistable (`_`-prefixed, empty, or not identifiers), malformed
+    /// sources and lines, and anything that exceeds the macro count or byte limits.
+    pub fn set_macro(&mut self, name: impl Into<String>, stored: StoredMacro) -> Result<(), SceneError> {
+        let name = name.into();
+        if name.len() > MAX_STORED_MACRO_NAME_BYTES {
+            return Err(SceneError::InvalidMacro(format!(
+                "macro name is {} bytes; the limit is {MAX_STORED_MACRO_NAME_BYTES}",
+                name.len()
+            )));
+        }
+        let name_ok = !name.is_empty()
+            && !name.starts_with('_')
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !name_ok {
+            return Err(SceneError::InvalidMacro(format!(
+                "'{name}' cannot be saved as a macro (names must be identifiers and must not start with '_')"
+            )));
+        }
+        if declared_macro_name(&stored.source) != Some(name.as_str()) {
+            return Err(SceneError::InvalidMacro(format!(
+                "macro '{name}' must be stored with source that declares 'def {name}(...)'"
+            )));
+        }
+        if !is_single_statement(&stored.source) {
+            return Err(SceneError::InvalidMacro(format!(
+                "macro '{name}' must be exactly one def statement"
+            )));
+        }
+        if self.parts.contains_key(&name) || self.instances.contains_key(&name) {
+            return Err(SceneError::InvalidMacro(format!(
+                "'{name}' is already a part or instance set; del(\"{name}\") it first"
+            )));
+        }
+        if self.instance_set_with_node(&name).is_some() {
+            return Err(SceneError::InvalidMacro(format!(
+                "'{name}' is already an instance node; choose another macro name"
+            )));
+        }
+        if self.scalars.contains_key(&name) {
+            return Err(SceneError::InvalidMacro(format!(
+                "'{name}' is already a variable; del(\"{name}\") is not available for variables, so choose another macro name"
+            )));
+        }
+        if stored.line == 0 || stored.line > MAX_STORED_MACRO_LINE {
+            return Err(SceneError::InvalidMacro(format!(
+                "macro '{name}' has an out-of-range source line {}",
+                stored.line
+            )));
+        }
+        if stored.source.len() > MAX_STORED_MACRO_BYTES {
+            return Err(SceneError::MacroLimit(format!(
+                "macro '{name}' is {} bytes; the limit is {MAX_STORED_MACRO_BYTES}",
+                stored.source.len()
+            )));
+        }
+        let replaced = self.macros.get(&name).map_or(0, |m| m.source.len());
+        if !self.macros.contains_key(&name) && self.macros.len() >= MAX_STORED_MACROS {
+            return Err(SceneError::MacroLimit(format!(
+                "the scene already holds {MAX_STORED_MACROS} macros; del() some before defining '{name}'"
+            )));
+        }
+        let stored_bytes: usize = self.macros.values().map(|m| m.source.len()).sum();
+        if stored_bytes - replaced + stored.source.len() > MAX_STORED_MACRO_TOTAL_BYTES {
+            return Err(SceneError::MacroLimit(format!(
+                "macro source would exceed {MAX_STORED_MACRO_TOTAL_BYTES} bytes in total; del() some macros first"
+            )));
+        }
+        self.macros.insert(name, Arc::new(stored));
+        Ok(())
+    }
+
+    /// Remove a persisted macro. Returns true when one was removed.
+    pub fn remove_macro(&mut self, name: &str) -> bool {
+        self.macros.remove(name).is_some()
+    }
+
+    /// Borrow all persisted macro definitions on the scene.
+    pub fn macros(&self) -> &BTreeMap<String, Arc<StoredMacro>> {
+        &self.macros
     }
 
     /// Remove all persisted scalar variables from the scene.
@@ -1173,6 +1319,7 @@ impl Scene {
             group_frames: Arc::clone(&self.group_frames),
             instances: self.instances.clone(),
             scalars: self.scalars.clone(),
+            macros: self.macros.clone(),
             consumed_operands: self.consumed_operands.clone(),
             part_order: self.part_order.clone(),
             op_counter: self.op_counter,
@@ -1190,6 +1337,7 @@ impl Scene {
         self.group_frames = snap.group_frames;
         self.instances = snap.instances;
         self.scalars = snap.scalars;
+        self.macros = snap.macros;
         self.consumed_operands = snap.consumed_operands;
         self.part_order = snap.part_order;
         self.op_counter = snap.op_counter;
@@ -1234,7 +1382,8 @@ impl Scene {
         let settings_changed = self.unit != baseline.unit || self.export_settings != baseline.export_settings;
         let edits = self.revision - tx.pre_revision > popped as u64
             || settings_changed
-            || self.scalars != baseline.scalars;
+            || self.scalars != baseline.scalars
+            || self.macros != baseline.macros;
 
         if self.revision > tx.pre_revision || settings_changed {
             self.revision = tx.pre_revision + 1;
@@ -1490,6 +1639,16 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         self.require_unperturbed_session()?;
         let name = name.into();
+        if self.macros.contains_key(&name) {
+            return Err(SceneError::OpFailed(format!(
+                "part '{name}' has the name of a macro. del(\"{name}\") the macro first, or choose another part name"
+            )));
+        }
+        if self.instances.contains_key(&name) {
+            return Err(SceneError::OpFailed(format!(
+                "part '{name}' has the name of instance set '{name}'. Pick another part name or another inst(..., name=)"
+            )));
+        }
         if let Some(set) = self.instance_set_with_node(&name) {
             return Err(SceneError::OpFailed(format!(
                 "part '{name}' has the name of a node of instance set '{set}'. \
@@ -1796,7 +1955,7 @@ impl Scene {
                 group: clean_group.clone(),
             })
             .collect();
-        // Check the actual generated names before replacing any existing set.
+        // Check the generated node names, then the set name, before replacing any existing set.
         for member in &entries {
             let node = &member.name;
             if self.parts.contains_key(node) {
@@ -1805,11 +1964,33 @@ impl Scene {
                      Pick another name= or rename the part"
                 )));
             }
+            if self.macros.contains_key(node) {
+                return Err(SceneError::OpFailed(format!(
+                    "inst '{name}' would export a node '{node}', which is already a macro. \
+                     Pick another name= or del(\"{node}\") the macro first"
+                )));
+            }
+            if node != &name && self.instances.contains_key(node) {
+                return Err(SceneError::OpFailed(format!(
+                    "inst '{name}' would export a node '{node}', which is already an instance set"
+                )));
+            }
             if let Some(owner) = self.instance_set_with_node(node).filter(|&owner| owner != name) {
                 return Err(SceneError::OpFailed(format!(
                     "inst '{name}' would export a node '{node}' already in instance set '{owner}'"
                 )));
             }
+        }
+        // A set may share its prototype's part name (`tree` -> `tree_0`, `tree_1`); only macros conflict.
+        if self.macros.contains_key(&name) {
+            return Err(SceneError::OpFailed(format!(
+                "inst '{name}' has the name of a macro. del(\"{name}\") the macro first, or pick another name="
+            )));
+        }
+        if let Some(owner) = self.instance_set_with_node(&name).filter(|&owner| owner != name) {
+            return Err(SceneError::OpFailed(format!(
+                "inst '{name}' is a node of instance set '{owner}'. Pick another name="
+            )));
         }
         self.instances.insert(name, entries);
         self.revision += 1;

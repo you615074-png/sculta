@@ -6,7 +6,14 @@ stmt       ::= def-stmt | ident ws "=" ws expr | expr
 def-stmt   ::= "def" [ \t]+ ident ws "(" ws-nl param-list? ws-nl ")" ws "=" ws expr
 param-list ::= param (ws-nl "," ws-nl param)* (ws-nl ",")?
 param      ::= ident (ws "=" ws expr)?
-expr       ::= add-expr (ws-nl "|" ws pipe-call)*
+expr       ::= cond-expr (ws-nl "|" ws pipe-call)*
+cond-expr  ::= or-expr (kwsp "if" kwsp or-expr kwsp "else" kwsp cond-expr)?
+or-expr    ::= and-expr (kwsp "or" kwsp and-expr)*
+and-expr   ::= not-expr (kwsp "and" kwsp not-expr)*
+not-expr   ::= "not" kwsp not-expr | cmp-expr
+cmp-expr   ::= add-expr (ws cmp-op ws add-expr)?
+cmp-op     ::= "==" | "!=" | "<=" | ">=" | "<" | ">"
+kwsp       ::= [ \t]+
 pipe-call  ::= pipe-op "(" ws-nl arg-list? ws-nl ")"
 
 add-expr   ::= mul-expr (ws ("+" | "-") ws mul-expr)*
@@ -26,7 +33,8 @@ arg        ::= (ident ws "=" ws)? expr
 
 tuple-or-paren ::= "(" ws-nl (expr (ws-nl "," ws-nl expr)* (ws-nl ",")?)? ws-nl ")"
 list-lit       ::= "[" ws-nl (list-comp | expr (ws-nl "," ws-nl expr)* (ws-nl ",")?)? ws-nl "]"
-list-comp      ::= expr [ \t\r\n]+ "for" [ \t\r\n]+ comp-targets [ \t\r\n]+ "in" [ \t\r\n]+ ("range" "(" ws-nl range-args ws-nl ")" | expr)
+list-comp      ::= expr [ \t\r\n]+ "for" [ \t\r\n]+ comp-targets [ \t\r\n]+ "in" [ \t\r\n]+ ("range" "(" ws-nl range-args ws-nl ")" | nocond-expr) (kwsp "if" kwsp expr)?
+nocond-expr    ::= or-expr (ws-nl "|" ws pipe-call)*
 comp-targets   ::= ident (ws "," ws ident)* | "(" ws-nl ident (ws-nl "," ws-nl ident)* (ws-nl ",")? ws-nl ")"
 range-args     ::= expr (ws-nl "," ws-nl expr (ws-nl "," ws-nl expr)?)?
 
@@ -39,7 +47,22 @@ pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect"
              | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
              | "unwrap" | "uv" | "tangents" | "decal_anchor" | "anchor" | "vcolor" | "bake_color" | "remesh" | "bisect" | "pivot" | "group"
 
-ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*
+ident      ::= "a" id-a | "e" id-e | "i" id-i | "n" id-n | "o" id-o | [A-Z_b-df-hj-mp-z] id-tail
+id-a      ::= ("n" id-an | [0-9A-Z_a-mo-z] id-tail)?
+id-an     ::= ("d" id-and | [0-9A-Z_a-ce-z] id-tail)?
+id-and    ::= [0-9A-Z_a-z] id-tail
+id-e      ::= ("l" id-el | [0-9A-Z_a-km-z] id-tail)?
+id-el     ::= ("s" id-els | [0-9A-Z_a-rt-z] id-tail)?
+id-els    ::= ("e" id-else | [0-9A-Z_a-df-z] id-tail)?
+id-else   ::= [0-9A-Z_a-z] id-tail
+id-i      ::= ("f" id-if | [0-9A-Z_a-eg-z] id-tail)?
+id-if     ::= [0-9A-Z_a-z] id-tail
+id-n      ::= ("o" id-no | [0-9A-Z_a-np-z] id-tail)?
+id-no     ::= ("t" id-not | [0-9A-Z_a-su-z] id-tail)?
+id-not    ::= [0-9A-Z_a-z] id-tail
+id-o      ::= ("r" id-or | [0-9A-Z_a-qs-z] id-tail)?
+id-or     ::= [0-9A-Z_a-z] id-tail
+id-tail   ::= [0-9A-Z_a-z]*
 number     ::= ([0-9]+ ("." [0-9]*)? | "." [0-9]+) ([eE] [+-]? [0-9]+)?
 string     ::= "\"" [^"]* "\"" | "'" [^']* "'"
 nl         ::= ([ \t]* (("#" [^\n]*)? "\r"? "\n" | ";"))+ [ \t]*
