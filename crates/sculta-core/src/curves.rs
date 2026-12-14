@@ -388,8 +388,54 @@ pub(crate) fn triangulate_polygon_with_holes_2d(
     ear_clip_2d(&stitched_pts, &stitched_idx)
 }
 
-/// Extrude a 2D polygon with arbitrary inner holes along Z in `[z0, z1]` into a 100% watertight solid!
-/// Uses mutual-visibility hole bridging (sorted by rightmost hole vertex) + ear-clipping triangulation.
+/// Large plates use constrained triangulation instead of searching every possible
+/// bridge for every hole. The three synthetic enclosing corners are never emitted.
+fn triangulate_large_cap(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>]) -> Option<Vec<[usize; 3]>> {
+    let points: Vec<_> = outer.iter().chain(holes.iter().flatten()).copied().collect();
+    let origin = outer[0];
+    let scale = points
+        .iter()
+        .map(|p| (p.0 - origin.0).abs().max((p.1 - origin.1).abs()))
+        .fold(0.0, f64::max);
+    if !scale.is_finite() || scale == 0.0 {
+        return None;
+    }
+    let mut scratch = crate::cdt::CdtScratch::with_capacity(points.len() + 3, 2 * points.len() + 1);
+    scratch.cdt.reset([[-4., -2.], [4., -2.], [0., 4.]], 1e-12);
+    for (i, &(x, y)) in points.iter().enumerate() {
+        if scratch.cdt.insert([(x - origin.0) / scale, (y - origin.1) / scale])? as usize != i + 3 {
+            return None;
+        }
+    }
+    let mut base = 3;
+    for ring in std::iter::once(outer).chain(holes.iter().map(Vec::as_slice)) {
+        for i in 0..ring.len() {
+            scratch.constrain((base + i) as u32, (base + (i + 1) % ring.len()) as u32)?;
+        }
+        base += ring.len();
+    }
+    // All material belongs to one connected region. Classify each region just once.
+    let mut keep = vec![None; scratch.compute_regions()];
+    let mut tris = Vec::new();
+    for (i, tri) in scratch.cdt.t.iter().enumerate() {
+        let region = &mut keep[scratch.label[i] as usize];
+        if tri.iter().any(|&v| v < 3) {
+            *region = Some(false);
+            continue;
+        }
+        let ids = tri.map(|v| v as usize - 3);
+        if *region.get_or_insert_with(|| {
+            let [a, b, c] = ids.map(|v| points[v]);
+            let p = ((a.0 + b.0 + c.0) / 3.0, (a.1 + b.1 + c.1) / 3.0);
+            pt_in_poly_2d(p, outer) && !holes.iter().any(|h| pt_in_poly_2d(p, h))
+        }) {
+            tris.push(ids);
+        }
+    }
+    Some(tris)
+}
+
+/// Extrude a 2D polygon with up to 512 holes along Z in [z0, z1].
 pub fn make_extrude_2d_with_holes(
     outer_in: &[(f64, f64)],
     holes_in: &[Vec<(f64, f64)>],
@@ -400,16 +446,34 @@ pub fn make_extrude_2d_with_holes(
     if outer_in.len() < 3 {
         return Err("extrude2d requires at least 3 outer polygon points".into());
     }
-    if holes_in.len() > 32 {
-        return Err("extrude2d exceeds maximum of 32 holes".into());
+    if holes_in.len() > 512 {
+        return Err("extrude2d exceeds maximum of 512 holes".into());
+    }
+    // One quad per point, plus two caps with N + 2H - 2 triangles each.
+    let n = outer_in.len() + holes_in.iter().map(Vec::len).sum::<usize>();
+    let cap_count = n + 2 * holes_in.len() - 2;
+    if n + 2 * cap_count > crate::vector2d::MAX_FACES {
+        return Err("extrude2d exceeds total face budget".into());
+    }
+    if !z0.is_finite()
+        || !z1.is_finite()
+        || !outer_in
+            .iter()
+            .chain(holes_in.iter().flatten())
+            .copied()
+            .all(crate::vector2d::finite)
+    {
+        return Err("extrude2d requires finite coordinates and height".into());
     }
     let (z_lo, z_hi) = if z0 <= z1 { (z0, z1) } else { (z1, z0) };
     if (z_hi - z_lo).abs() < 1e-6 {
         return Err("extrude2d height must be non-zero".into());
     }
 
+    // Translate before measuring winding: CAD drawings can be far from the origin.
+    let area = |ring: &[(f64, f64)]| ring.windows(2).map(|s| cross2d(ring[0], s[0], s[1])).sum::<f64>();
     let mut outer = outer_in.to_vec();
-    if poly_area_2d(&outer) < 0.0 {
+    if area(&outer) < 0.0 {
         outer.reverse(); // CCW
     }
 
@@ -419,12 +483,17 @@ pub fn make_extrude_2d_with_holes(
             return Err("each hole polygon must have >= 3 points".into());
         }
         let mut hv = h.clone();
-        if poly_area_2d(&hv) > 0.0 {
+        if area(&hv) > 0.0 {
             hv.reverse(); // CW for inner holes
         }
         holes.push(hv);
     }
 
+    // Reject crossings before entering the constrained edge insertion code.
+    let boundaries = std::iter::once(outer.as_slice())
+        .chain(holes.iter().map(Vec::as_slice))
+        .collect::<Vec<_>>();
+    crate::vector2d::check_intersections(&boundaries)?;
     // Add all bottom and top vertices directly to PolyMesh
     let mut m = PolyMesh::new();
     let mut bot_loops: Vec<Vec<usize>> = Vec::with_capacity(1 + holes.len());
@@ -458,73 +527,38 @@ pub fn make_extrude_2d_with_holes(
         }
     }
 
-    // Bridge all holes into the outer polygon (sorted descending by max-X vertex of each hole)
-    let mut hole_order: Vec<(usize, usize, f64)> = holes
-        .iter()
-        .enumerate()
-        .filter_map(|(hi, h)| {
-            let (best_j, p) = h
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
-            Some((hi, best_j, p.0))
-        })
-        .collect();
-    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));
-
-    let mut stitched_pts: Vec<(f64, f64)> = outer.clone();
-    let mut stitched_top: Vec<usize> = top_loops[0].clone();
-    let mut stitched_bot: Vec<usize> = bot_loops[0].clone();
-
-    let all_holes: Vec<&[(f64, f64)]> = holes.iter().map(Vec::as_slice).collect();
-    let mut pending: Vec<usize> = hole_order.iter().map(|h| h.0).collect();
-    for (hi, h_start, _) in hole_order {
-        pending.retain(|&p| p != hi);
-        let h_pts = &holes[hi];
-        let h_top = &top_loops[hi + 1];
-        let h_bot = &bot_loops[hi + 1];
-        let pend: Vec<&[(f64, f64)]> = pending.iter().map(|&p| holes[p].as_slice()).collect();
-        let best_oi = choose_hole_bridge(&stitched_pts, h_pts, h_start, &pend, &outer, &all_holes);
-        let sn = stitched_pts.len();
-
-        // Splice hole loop (starting at h_start) into stitched polygon at best_oi
-        let hn = h_pts.len();
-        let mut new_pts = Vec::with_capacity(sn + hn + 2);
-        let mut new_top = Vec::with_capacity(sn + hn + 2);
-        let mut new_bot = Vec::with_capacity(sn + hn + 2);
-
-        for i in 0..=best_oi {
-            new_pts.push(stitched_pts[i]);
-            new_top.push(stitched_top[i]);
-            new_bot.push(stitched_bot[i]);
-        }
-        for k in 0..=hn {
-            let idx = (h_start + k) % hn;
-            new_pts.push(h_pts[idx]);
-            new_top.push(h_top[idx]);
-            new_bot.push(h_bot[idx]);
-        }
-        for i in best_oi..sn {
-            new_pts.push(stitched_pts[i]);
-            new_top.push(stitched_top[i]);
-            new_bot.push(stitched_bot[i]);
-        }
-        stitched_pts = new_pts;
-        stitched_top = new_top;
-        stitched_bot = new_bot;
+    // Top and bottom have identical connectivity. Triangulate only once.
+    let tris = if holes.len() > 32 || n > 256 {
+        triangulate_large_cap(&outer, &holes)
+            .ok_or("extrude2d: cannot constrain cap edges, check for intersecting contours")?
+    } else {
+        let mut start = outer.len();
+        let indexed = holes
+            .into_iter()
+            .map(|points| {
+                let end = start + points.len();
+                let ids = (start..end).collect();
+                start = end;
+                (points, ids)
+            })
+            .collect::<Vec<_>>();
+        triangulate_polygon_with_holes_2d(&outer, &(0..outer.len()).collect::<Vec<_>>(), &indexed)
+    };
+    if tris.len() != cap_count {
+        return Err("extrude2d: incomplete cap triangulation, check contour topology".into());
     }
-
-    // Triangulate top cap (CCW -> +Z) and bottom cap (CW -> -Z)
-    let top_tris = ear_clip_2d(&stitched_pts, &stitched_top);
-    let bot_tris = ear_clip_2d(&stitched_pts, &stitched_bot);
+    let top: Vec<_> = top_loops.into_iter().flatten().collect();
+    let bot: Vec<_> = bot_loops.into_iter().flatten().collect();
     let s_top = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, z_hi), Vec3::Z));
     let s_bot = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, z_lo), -Vec3::Z));
     let side_count = m.faces.len();
-    for [a, b, c] in top_tris {
+    for tri in &tris {
+        let [a, b, c] = tri.map(|i| top[i]);
         let fi = m.add_face(smallvec![a, b, c], op_id, Some("top"));
         m.faces[fi].surface = Some(SurfaceRef::new(s_top, true));
     }
-    for [a, b, c] in bot_tris {
+    for tri in &tris {
+        let [a, b, c] = tri.map(|i| bot[i]);
         let fi = m.add_face(smallvec![a, c, b], op_id, Some("bottom"));
         m.faces[fi].surface = Some(SurfaceRef::new(s_bot, true));
     }

@@ -2,6 +2,7 @@
 //! All primitives follow Z-up right-handed coordinates with exact outward winding.
 
 use crate::analytic::{AnalyticSurface, SurfaceRef, MIN_ANALYTIC_CURVED_SEGS};
+pub use crate::font::{TextOptions, TextStyle};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use smallvec::smallvec;
@@ -1571,9 +1572,29 @@ pub fn make_sweep(
     Ok(m)
 }
 
-/// Watertight 3D extruded block-stroke typography centered in XY, resting on z in [0, depth].
-/// Supports A-Z, 0-9, '-', '.', '_', ':' and spaces for embossed/debossed CAD labels.
+/// Compatibility entry point for the 5x7 pixel font (A-Z, 0-9, space and - . _ :).
 pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<PolyMesh, String> {
+    validate_text(text, height, depth)?;
+    pixel_text(text, height, depth, op_id)
+}
+
+/// Extruded text centered in XY, resting at Z = 0. Height denotes built-in cap
+/// height or one TrueType em. Default options select case-sensitive ASCII outlines.
+pub fn make_text_3d_with_options(
+    text: &str,
+    height: f64,
+    depth: f64,
+    options: TextOptions<'_>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    validate_text(text, height, depth)?;
+    match options.style {
+        TextStyle::Pixel => pixel_text(text, height, depth, op_id),
+        _ => crate::font::vector_text(text, height, depth, options, op_id),
+    }
+}
+
+fn validate_text(text: &str, height: f64, depth: f64) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("text3d requires non-empty text".into());
     }
@@ -1583,6 +1604,10 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
     if !height.is_finite() || !depth.is_finite() || height <= 1e-5 || depth <= 1e-5 {
         return Err("text3d height and depth must be positive".into());
     }
+    Ok(())
+}
+
+fn pixel_text(text: &str, height: f64, depth: f64, op_id: u32) -> Result<PolyMesh, String> {
     let glyph = |ch: char| -> [u8; 7] {
         match ch.to_ascii_uppercase() {
             'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
