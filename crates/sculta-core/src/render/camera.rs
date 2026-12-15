@@ -2,6 +2,15 @@ use super::{OrthoCam, PolyMesh, Vec3};
 use serde::Deserialize;
 use std::collections::HashMap;
 
+/// Maximum accepted camera image width or height in pixels.
+pub const MAX_CAMERA_DIM: usize = 2048;
+/// Minimum accepted orthographic vertical span (prevents extreme projection overflow).
+pub const MIN_ORTHO_HEIGHT: f64 = 1e-6;
+/// Minimum accepted perspective vertical field of view in degrees.
+pub const MIN_FOV_Y_DEGREES: f64 = 1e-3;
+/// Maximum accepted perspective vertical field of view in degrees.
+pub const MAX_FOV_Y_DEGREES: f64 = 179.9;
+
 /// One frame of a camera path, in Sculta's right-handed Z-up scene coordinates.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,6 +22,52 @@ pub struct Camera {
     pub height: usize,
     pub ortho_height: Option<f64>,
     pub fov_y_degrees: Option<f64>,
+}
+
+impl Camera {
+    /// Validate camera dimensions, finite/non-degenerate frame vectors, and projection bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=MAX_CAMERA_DIM).contains(&self.width)
+            || !(1..=MAX_CAMERA_DIM).contains(&self.height)
+        {
+            return Err(format!(
+                "camera width and height must each be in 1..={MAX_CAMERA_DIM}"
+            ));
+        }
+        let eye = Vec3::from_array(self.eye);
+        let target = Vec3::from_array(self.target);
+        let up = Vec3::from_array(self.up);
+        if !eye.is_finite() || !target.is_finite() || !up.is_finite() {
+            return Err("eye, target and up must contain only finite coordinates".into());
+        }
+        let direction = target - eye;
+        if !direction.is_finite() || !direction.len().is_finite() || direction.len() <= 1e-15 {
+            return Err("eye and target must define a finite non-zero view direction".into());
+        }
+        if !up.len().is_finite() || up.len() <= 1e-15 {
+            return Err("up must be a finite non-zero vector".into());
+        }
+        let axes = OrthoCam::from_dir(direction, up.normalized());
+        if !axes.right.is_finite() || axes.right.len_sq() < 0.99 {
+            return Err("eye, target and up must define a finite camera frame".into());
+        }
+        let height = self.height as f64;
+        match (self.ortho_height, self.fov_y_degrees) {
+            (Some(h), None) if h.is_finite() && h >= MIN_ORTHO_HEIGHT && (height / h).is_finite() => {
+                Ok(())
+            }
+            (None, Some(a))
+                if a.is_finite()
+                    && (MIN_FOV_Y_DEGREES..=MAX_FOV_Y_DEGREES).contains(&a)
+                    && (height * 0.5 / (a.to_radians() * 0.5).tan()).is_finite() =>
+            {
+                Ok(())
+            }
+            _ => Err(format!(
+                "supply exactly one of ortho_height >= {MIN_ORTHO_HEIGHT:e} or fov_y_degrees in [{MIN_FOV_Y_DEGREES:e}, {MAX_FOV_Y_DEGREES}]"
+            )),
+        }
+    }
 }
 
 pub(super) struct Frame {
@@ -28,24 +83,15 @@ pub(super) struct Frame {
 
 impl Frame {
     pub fn new(camera: &Camera, mesh: &PolyMesh) -> Result<Self, String> {
-        if !(1..=2048).contains(&camera.width) || !(1..=2048).contains(&camera.height) {
-            return Err("camera width and height must each be in 1..=2048".into());
-        }
+        camera.validate()?;
         let eye = Vec3::from_array(camera.eye);
         let direction = Vec3::from_array(camera.target) - eye;
         let axes = OrthoCam::from_dir(direction, Vec3::from_array(camera.up).normalized());
-        if axes.right.len_sq() < 0.99 || !direction.len().is_finite() {
-            return Err("eye, target and up must define a finite camera frame".into());
-        }
         let height = camera.height as f64;
         let (scale, perspective) = match (camera.ortho_height, camera.fov_y_degrees) {
-            (Some(h), None) if h.is_finite() && h > 0.0 => (height / h, false),
-            (None, Some(a)) if a > 0.0 && a < 180.0 => {
-                (height * 0.5 / (a.to_radians() * 0.5).tan(), true)
-            }
-            _ => {
-                return Err("supply one positive ortho_height or fov_y_degrees in (0, 180)".into())
-            }
+            (Some(h), None) => (height / h, false),
+            (None, Some(a)) => (height * 0.5 / (a.to_radians() * 0.5).tan(), true),
+            _ => unreachable!("Camera::validate ensures an exclusive projection"),
         };
         let near = direction.len() * 1e-4;
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);

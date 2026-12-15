@@ -30,7 +30,10 @@ const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|to
 
 fn command_usage(cmd: &str) -> Option<String> {
     let options = match cmd {
-        "eval" | "lint" => format!(
+        "eval" => format!(
+            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] [[--size PX] [--view quad|front|back|right|left|top|iso] | --camera FILE] [--quality fast|studio] [file|-]"
+        ),
+        "lint" => format!(
             "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {PREVIEW_OPTIONS} [file|-]"
         ),
         "render" => format!(
@@ -338,6 +341,7 @@ fn main() {
         other => unknown_command(other),
     }
 
+    let is_eval_cmd = args[0] == "eval";
     let is_lint_cmd = args[0] == "lint";
     let is_render_cmd = args[0] == "render";
     let is_draw_cmd = args[0] == "draw";
@@ -435,7 +439,7 @@ fn main() {
                 draw_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--camera" if is_render_cmd => {
+            "--camera" if is_eval_cmd || is_render_cmd => {
                 camera_path = Some(PathBuf::from(option_value(&args, i).unwrap_or_else(|| {
                     eprintln!("ERR: --camera requires a JSON file");
                     process::exit(2)
@@ -675,14 +679,18 @@ fn main() {
                     }
                 }
             }
+            // Load and validate --camera once before writing or replacing any output.
+            let loaded_camera = match camera_path {
+                Some(ref path) => match camera::load(path) {
+                    Ok(cam) => Some(cam),
+                    Err(e) => fail_output(format!("render failed: {e}")),
+                },
+                None => None,
+            };
             for out in out_paths.iter().chain(render_path.iter()) {
                 if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
-                    let res = if let Some(ref path) = camera_path {
-                        if render_quality == sculta_core::render::RenderQuality::Fast {
-                            camera::render(&scene, export_scene, path, out)
-                        } else {
-                            render_camera_with_quality(&scene, export_scene, path, out, render_quality)
-                        }
+                    let res = if let Some(ref cam) = loaded_camera {
+                        camera::render(&scene, export_scene, cam, out, render_quality)
                     } else if render_quality == sculta_core::render::RenderQuality::Fast {
                         if export_scene {
                             scene.render_preview_scene_view(out, render_size, &render_view)
@@ -802,27 +810,4 @@ fn require_extension(flag: &str, path: &Path, ext: &str) {
         eprintln!("ERR: {flag} expects a .{ext} path (got '{}')", path.display());
         process::exit(2);
     }
-}
-
-fn render_camera_with_quality(
-    scene: &Scene,
-    all: bool,
-    path: &Path,
-    png: &Path,
-    quality: sculta_core::render::RenderQuality,
-) -> Result<(), sculta_core::SceneError> {
-    let camera: sculta_core::render::Camera = serde_json::from_slice(
-        &std::fs::read(path)
-            .map_err(|e| sculta_core::SceneError::OpFailed(format!("read {}: {e}", path.display())))?,
-    )
-    .map_err(|e| sculta_core::SceneError::OpFailed(format!("camera {}: {e}", path.display())))?;
-    let mesh = if all {
-        scene.merged_scene_mesh()?
-    } else {
-        scene.merged_mesh(None)?
-    };
-    let image = sculta_core::render::render_camera_png_bytes_with_quality(&mesh, &camera, quality)
-        .map_err(sculta_core::SceneError::OpFailed)?;
-    std::fs::write(png, image)
-        .map_err(|e| sculta_core::SceneError::OpFailed(format!("write {}: {e}", png.display())))
 }

@@ -21,7 +21,7 @@ const help = host<string, Action, string>({
     if (result.status !== 0 || result.stderr) return result.stderr || "command failed";
     if (op === "literal") return result.stdout.includes("part:") ? "ok" : "ignored literal filename";
     if (!result.stdout.startsWith("USAGE:\n  sculta " + command + " ")) return "missing focused help";
-    return result.stdout.includes("--camera ") === (!!native && command === "render")
+    return result.stdout.includes("--camera ") === (!!native && (command === "eval" || command === "render"))
       ? "ok" : "wrong camera availability";
   },
   close: cwd => rmSync(cwd, { recursive: true, force: true }),

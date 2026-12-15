@@ -7,6 +7,10 @@
 //!   4. `export`  — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via Blender bridge), or 4-view `.png`
 
 use sculta_core::invariants::DisplayVolume;
+use sculta_core::render::{
+    render_camera_png_bytes_with_quality, render_view_png_bytes_with_quality, Camera,
+    PreviewOptions, RenderQuality, MAX_CAMERA_DIM,
+};
 use sculta_core::{Scene, SceneError};
 use sculta_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
 use serde_json::{json, Value};
@@ -39,6 +43,8 @@ struct ExportOptions<'a> {
     is_scene: bool,
     size: usize,
     view: &'a str,
+    quality: RenderQuality,
+    camera: Option<Camera>,
 }
 
 struct ToolCallResult {
@@ -89,6 +95,24 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+fn camera_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Custom PNG camera (mutually exclusive with size/view).",
+        "properties": {
+            "eye": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "up": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "width": { "type": "integer", "minimum": 1, "maximum": MAX_CAMERA_DIM },
+            "height": { "type": "integer", "minimum": 1, "maximum": MAX_CAMERA_DIM },
+            "fov_y_degrees": { "type": "number" },
+            "ortho_height": { "type": "number" }
+        },
+        "required": ["eye", "target", "up", "width", "height"],
+        "additionalProperties": false
+    })
+}
+
 fn tools_schema() -> Value {
     json!([
         {
@@ -103,7 +127,9 @@ fn tools_schema() -> Value {
                     "part": { "type": "string" },
                     "scene": { "type": "boolean", "description": "All parts." },
                     "size": { "type": "integer" },
-                    "view": { "type": "string", "enum": ["quad", "front", "back", "right", "left", "top", "iso"] }
+                    "view": { "type": "string", "enum": ["quad", "front", "back", "right", "left", "top", "iso"] },
+                    "quality": { "type": "string", "enum": ["fast", "studio"], "description": "PNG quality (default: fast)." },
+                    "camera": camera_schema()
                 },
                 "required": ["code"]
             }
@@ -147,7 +173,9 @@ fn tools_schema() -> Value {
                     "part": { "type": "string" },
                     "scene": { "type": "boolean", "description": "All parts." },
                     "size": { "type": "integer", "description": "PNG px." },
-                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" }
+                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" },
+                    "quality": { "type": "string", "enum": ["fast", "studio"], "description": "PNG quality (default: fast)." },
+                    "camera": camera_schema()
                 }
             }
         }
@@ -242,6 +270,98 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
         .filter(|s| !s.is_empty()))
 }
 
+fn req_camera_dim(obj: &serde_json::Map<String, Value>, key: &str) -> Result<usize, String> {
+    let v = obj
+        .get(key)
+        .ok_or_else(|| format!("ERR: 'camera.{key}' is required"))?;
+    let n = v
+        .as_f64()
+        .filter(|n| n.is_finite() && n.fract() == 0.0)
+        .ok_or_else(|| format!("ERR: 'camera.{key}' must be an integer, got {v}"))?;
+    if !(1.0..=MAX_CAMERA_DIM as f64).contains(&n) {
+        return Err(format!(
+            "ERR: 'camera.{key}' must be in 1..={MAX_CAMERA_DIM}, got {v}"
+        ));
+    }
+    Ok(n as usize)
+}
+
+fn req_camera_vec3(obj: &serde_json::Map<String, Value>, key: &str) -> Result<[f64; 3], String> {
+    let v = obj
+        .get(key)
+        .ok_or_else(|| format!("ERR: 'camera.{key}' is required"))?;
+    let arr = v
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .ok_or_else(|| format!("ERR: 'camera.{key}' must be a 3-number array, got {v}"))?;
+    let mut out = [0.0f64; 3];
+    for (idx, item) in arr.iter().enumerate() {
+        out[idx] = item
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| {
+                format!("ERR: 'camera.{key}[{idx}]' must be a finite number, got {item}")
+            })?;
+    }
+    Ok(out)
+}
+
+fn opt_camera_f64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("ERR: 'camera.{key}' must be a finite number, got {v}")),
+    }
+}
+
+fn parse_camera(args: &Value) -> Result<Option<Camera>, String> {
+    const CAMERA_FIELDS: &[&str] = &[
+        "eye",
+        "fov_y_degrees",
+        "height",
+        "ortho_height",
+        "target",
+        "up",
+        "width",
+    ];
+    let val = match args.get("camera") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("ERR: 'camera' must be an object, got {val}"))?;
+    if let Some(unknown) = obj.keys().find(|k| !CAMERA_FIELDS.contains(&k.as_str())) {
+        return Err(format!(
+            "ERR: 'camera': unknown field '{unknown}' (valid: {})",
+            CAMERA_FIELDS.join(", ")
+        ));
+    }
+    let width = req_camera_dim(obj, "width")?;
+    let height = req_camera_dim(obj, "height")?;
+    let eye = req_camera_vec3(obj, "eye")?;
+    let target = req_camera_vec3(obj, "target")?;
+    let up = req_camera_vec3(obj, "up")?;
+    let ortho_height = opt_camera_f64(obj, "ortho_height")?;
+    let fov_y_degrees = opt_camera_f64(obj, "fov_y_degrees")?;
+
+    let camera = Camera {
+        eye,
+        target,
+        up,
+        width,
+        height,
+        ortho_height,
+        fov_y_degrees,
+    };
+    camera.validate().map_err(|e| format!("ERR: camera: {e}"))?;
+
+    Ok(Some(camera))
+}
+
 // Validate even fused export options before eval can change the scene.
 fn export_options<'a>(args: &'a Value, paths: &[String]) -> Result<ExportOptions<'a>, String> {
     let part = opt_str(args, "part")?;
@@ -250,10 +370,23 @@ fn export_options<'a>(args: &'a Value, paths: &[String]) -> Result<ExportOptions
         return Err("ERR: Choose 'part' or 'scene=true' for export, not both".into());
     }
     // JSON numbers like 256.0 are integers too. Only PNG output uses the u32 size.
-    let size = opt_arg(args, "size", "an integer", |v| v.as_f64().filter(|n| n.fract() == 0.0))?
-        .unwrap_or(512.0);
-    let view = opt_arg(args, "view", "a string", Value::as_str)?.unwrap_or("quad").trim();
-    if paths.iter().any(|p| Path::new(p).extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))) {
+    let size_opt = opt_arg(args, "size", "an integer", |v| v.as_f64().filter(|n| n.fract() == 0.0))?;
+    let view_opt = opt_arg(args, "view", "a string", Value::as_str)?;
+    let quality = match opt_arg(args, "quality", "a string", Value::as_str)? {
+        Some(q) => RenderQuality::parse(q).map_err(|e| format!("ERR: {e}"))?,
+        None => RenderQuality::Fast,
+    };
+    let camera = parse_camera(args)?;
+    if camera.is_some() && (size_opt.is_some() || view_opt.is_some()) {
+        return Err(
+            "ERR: 'camera' supplies both view and image dimensions; omit 'size' and 'view'".into(),
+        );
+    }
+    let size = size_opt.unwrap_or(512.0);
+    let view = view_opt.unwrap_or("quad").trim();
+    if camera.is_none()
+        && paths.iter().any(|p| Path::new(p).extension().is_some_and(|e| e.eq_ignore_ascii_case("png")))
+    {
         if !(0.0..=u32::MAX as f64).contains(&size) {
             return Err(format!("ERR: 'size' must be a non-negative 32-bit integer, got {size}"));
         }
@@ -263,7 +396,14 @@ fn export_options<'a>(args: &'a Value, paths: &[String]) -> Result<ExportOptions
             return Err("ERR: 'view' must name a preview angle: quad, front, back, right, left, top, or iso".into());
         }
     }
-    Ok(ExportOptions { part, is_scene, size: size as usize, view })
+    Ok(ExportOptions {
+        part,
+        is_scene,
+        size: size as usize,
+        view,
+        quality,
+        camera,
+    })
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -275,14 +415,46 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+fn quality_label(quality: RenderQuality) -> &'static str {
+    match quality {
+        RenderQuality::Fast => "fast",
+        RenderQuality::Studio => "studio",
+    }
+}
+
+fn render_png_bytes(scene: &Scene, options: &ExportOptions<'_>) -> Result<Vec<u8>, SceneError> {
+    let mesh = if options.is_scene {
+        scene.merged_scene_mesh()?
+    } else {
+        scene.merged_mesh(options.part)?
+    };
+    let bytes = if let Some(ref camera) = options.camera {
+        render_camera_png_bytes_with_quality(&mesh, camera, options.quality)
+    } else {
+        render_view_png_bytes_with_quality(
+            &mesh,
+            options.size,
+            options.view,
+            PreviewOptions::default(),
+            options.quality,
+        )
+    };
+    bytes.map_err(SceneError::OpFailed)
+}
+
 fn export_single_path(
     scene: &mut Scene,
     p: &str,
-    part: Option<&str>,
-    is_scene: bool,
-    size: usize,
-    view: &str,
+    options: &ExportOptions<'_>,
 ) -> Result<(String, Option<Vec<u8>>), String> {
+    let ExportOptions {
+        part,
+        is_scene,
+        size,
+        view,
+        quality,
+        ref camera,
+    } = *options;
     let path = PathBuf::from(p);
     if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("ERR: {e}"))?;
@@ -293,26 +465,50 @@ fn export_single_path(
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
 
+    if ext == "png" {
+        let t0 = Instant::now();
+        let bytes = render_png_bytes(scene, options)
+            .and_then(|bytes| {
+                std::fs::write(&path, &bytes)
+                    .map(|()| bytes)
+                    .map_err(|e| SceneError::OpFailed(e.to_string()))
+            })
+            .map_err(|e| format!("ERR: {e}"))?;
+        scene.mark_rendered();
+        let fallback_dims = camera
+            .as_ref()
+            .map_or((size as u32, size as u32), |c| (c.width as u32, c.height as u32));
+        let (w, h) = png_dimensions(&bytes).unwrap_or(fallback_dims);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let q = quality_label(quality);
+        let msg = match (is_scene, camera.is_some(), quality) {
+            (true, true, _) => format!(
+                "OK rendered {w}x{h} scene camera preview '{p}' (parts={}, quality={q}) [{ms:.2}ms]",
+                scene.part_names().len()
+            ),
+            (false, true, _) => format!(
+                "OK rendered {w}x{h} camera preview '{p}' (quality={q}) [{ms:.2}ms]"
+            ),
+            (true, false, RenderQuality::Fast) => format!(
+                "OK rendered {w}x{h} scene {view} preview '{p}' (parts={}) [{ms:.2}ms]",
+                scene.part_names().len()
+            ),
+            (true, false, RenderQuality::Studio) => format!(
+                "OK rendered {w}x{h} scene {view} preview '{p}' (parts={}, quality=studio) [{ms:.2}ms]",
+                scene.part_names().len()
+            ),
+            (false, false, RenderQuality::Fast) => {
+                format!("OK rendered {w}x{h} {view} preview '{p}' [{ms:.2}ms]")
+            }
+            (false, false, RenderQuality::Studio) => {
+                format!("OK rendered {w}x{h} {view} preview '{p}' (quality=studio) [{ms:.2}ms]")
+            }
+        };
+        return Ok((msg, Some(bytes)));
+    }
+
     if is_scene {
-        if ext == "png" {
-            let t0 = Instant::now();
-            let bytes = scene
-                .render_preview_scene_view_bytes(size, view)
-                .and_then(|bytes| {
-                    std::fs::write(&path, &bytes)
-                        .map(|()| bytes)
-                        .map_err(|e| SceneError::OpFailed(e.to_string()))
-                })
-                .map_err(|e| format!("ERR: {e}"))?;
-            scene.mark_rendered();
-            let (w, h) = png_dimensions(&bytes).unwrap_or((size as u32, size as u32));
-            let msg = format!(
-                "OK rendered {w}x{h} scene {view} preview '{p}' (parts={}) [{:.2}ms]",
-                scene.part_names().len(),
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-            Ok((msg, Some(bytes)))
-        } else if ext == "svg" {
+        if ext == "svg" {
             let t0 = Instant::now();
             scene
                 .export_blueprint_svg_scene(&path)
@@ -335,23 +531,6 @@ fn export_single_path(
             );
             Ok((msg, None))
         }
-    } else if ext == "png" {
-        let t0 = Instant::now();
-        let bytes = scene
-            .render_preview_view_bytes(part, size, view)
-            .and_then(|bytes| {
-                std::fs::write(&path, &bytes)
-                    .map(|()| bytes)
-                    .map_err(|e| SceneError::OpFailed(e.to_string()))
-            })
-            .map_err(|e| format!("ERR: {e}"))?;
-        scene.mark_rendered();
-        let (w, h) = png_dimensions(&bytes).unwrap_or((size as u32, size as u32));
-        let msg = format!(
-            "OK rendered {w}x{h} {view} preview '{p}' [{:.2}ms]",
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok((msg, Some(bytes)))
     } else if ext == "svg" {
         let t0 = Instant::now();
         scene
@@ -435,6 +614,17 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
     }
 }
 
+fn strip_trailing_sync_line(text: &str) -> String {
+    if let Some((head, tail)) = text.rsplit_once('\n') {
+        if tail.starts_with("sync: ") {
+            return head.to_string();
+        }
+    } else if text.starts_with("sync: ") {
+        return String::new();
+    }
+    text.to_string()
+}
+
 fn export_paths(
     scene: &mut Scene,
     paths: &[String],
@@ -442,10 +632,9 @@ fn export_paths(
     mut lines: Vec<String>,
 ) -> Result<ToolOk, String> {
     let after_eval = !lines.is_empty();
-    let ExportOptions { part, is_scene, size, view } = options;
     let mut pngs = Vec::new();
     for p in paths {
-        match export_single_path(scene, p, part, is_scene, size, view) {
+        match export_single_path(scene, p, &options) {
             Ok((msg, maybe_png)) => {
                 lines.push(msg);
                 if let Some(bytes) = maybe_png {
@@ -460,25 +649,35 @@ fn export_paths(
                     String::new()
                 };
                 lines.push(format!("ERR: export '{p}' failed{context}: {detail}"));
+                if after_eval {
+                    if let Some(sync) = scene.sync_status(true) {
+                        lines.push(sync);
+                    }
+                }
                 return Err(lines.join("\n"));
             }
         }
     }
-    if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
+    if let Some(note) = multi_part_single_export_note(scene, options.part, options.is_scene) {
         lines.push(note);
     }
-    if let Some(note) = consumed_helper_export_note(scene, is_scene) {
+    if let Some(note) = consumed_helper_export_note(scene, options.is_scene) {
         lines.push(note);
+    }
+    if after_eval {
+        if let Some(sync) = scene.sync_status(true) {
+            lines.push(sync);
+        }
     }
     Ok(ToolOk::with_pngs(lines.join("\n"), pngs))
 }
 
 /// The argument names of each tool, as in `tools_schema()` (a test keeps the two equal).
 const TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
-    ("eval", &["code", "out", "part", "scene", "size", "strict", "view"]),
+    ("eval", &["camera", "code", "out", "part", "quality", "scene", "size", "strict", "view"]),
     ("inspect", &["lint", "part", "topic"]),
     ("tx", &["action", "tag"]),
-    ("export", &["part", "path", "paths", "scene", "size", "view"]),
+    ("export", &["camera", "part", "path", "paths", "quality", "scene", "size", "view"]),
 ];
 
 /// Refuse an argument the tool does not declare, so a typo (`stirct`) or an option the tool
@@ -515,7 +714,12 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
             let options = export_options(args, &out_paths)?;
             scene.strict_manifold = opt_bool(args, "strict")?.unwrap_or(true);
             let obs = eval_script(scene, Dialect::Pipe, code).map_err(|e| format!("ERR: {e}"))?;
-            let mut lines = vec![obs.text];
+            let obs_text = if out_paths.is_empty() {
+                obs.text
+            } else {
+                strip_trailing_sync_line(&obs.text)
+            };
+            let mut lines = vec![obs_text];
             if let Some(crit) = scene.lint(sculta_core::LintOptions::default()).critique_text() {
                 lines.push(crit);
             }
@@ -1163,17 +1367,17 @@ mod tests {
         let r = handle_tool_call(&mut scene, "eval", &json!({ "code": "b = box(1, 1, 1)" }));
         assert!(!r.is_error, "{}", r.text);
 
-        // A camera the tool does not take must not render the default view and answer OK.
+        // An unknown argument must not render the default view and answer OK.
         let cam = tmp.join("cam.png");
         let r = handle_tool_call(
             &mut scene,
             "export",
-            &json!({ "path": cam, "scene": true, "camera": { "eye": [3, -4, 2], "target": [0, 0, 0] } }),
+            &json!({ "path": cam, "scene": true, "lighting": "studio" }),
         );
         assert!(r.is_error, "{}", r.text);
         assert_eq!(
             r.text,
-            "ERR: export: unknown argument 'camera' (valid: part, path, paths, scene, size, view)"
+            "ERR: export: unknown argument 'lighting' (valid: camera, part, path, paths, quality, scene, size, view)"
         );
         assert!(!cam.exists());
 
@@ -1181,7 +1385,7 @@ mod tests {
         let r = handle_tool_call(&mut scene, "eval", &json!({ "code": "c = box(1, 1, 1)", "stirct": false }));
         assert_eq!(
             r.text,
-            "ERR: eval: unknown argument 'stirct' (valid: code, out, part, scene, size, strict, view)"
+            "ERR: eval: unknown argument 'stirct' (valid: camera, code, out, part, quality, scene, size, strict, view)"
         );
         assert_eq!(scene.part_names().len(), 1);
         let r = handle_tool_call(&mut scene, "inspect", &json!({ "lnit": true }));
@@ -1204,9 +1408,20 @@ mod tests {
 
         // Every declared argument is still accepted.
         let png = tmp.join("all.png");
+        let cam_png = tmp.join("cam_all.png");
+        let valid_cam = json!({
+            "eye": [3.0, -4.0, 2.0],
+            "target": [0.0, 0.0, 0.0],
+            "up": [0.0, 0.0, 1.0],
+            "width": 64,
+            "height": 48,
+            "fov_y_degrees": 45.0
+        });
         for (tool, args) in [
-            ("eval", json!({ "code": "d = box(1, 1, 1, at=(3, 0, 0))", "strict": true, "out": [png], "part": "d", "scene": false, "size": 64, "view": "iso" })),
-            ("export", json!({ "path": png, "paths": [png], "part": "d", "scene": false, "size": 64, "view": "top" })),
+            ("eval", json!({ "code": "d = box(1, 1, 1, at=(3, 0, 0))", "strict": true, "out": [png], "part": "d", "scene": false, "size": 64, "view": "iso", "quality": "fast" })),
+            ("eval", json!({ "code": "d = box(1, 1, 1, at=(3, 0, 0))", "strict": true, "out": [cam_png], "part": "d", "scene": false, "quality": "studio", "camera": valid_cam })),
+            ("export", json!({ "path": png, "paths": [png], "part": "d", "scene": false, "size": 64, "view": "top", "quality": "studio" })),
+            ("export", json!({ "path": cam_png, "part": "d", "scene": false, "quality": "fast", "camera": valid_cam })),
             ("inspect", json!({ "part": "d", "lint": false })),
             ("inspect", json!({ "topic": "uv" })),
             ("tx", json!({ "action": "checkpoint", "tag": "t" })),
@@ -2004,5 +2219,376 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         let mut r = reader(b"0123456789", 4);
         assert!(matches!(read(&mut r, 8), Frame::TooLong));
         assert!(matches!(read(&mut r, 8), Frame::Eof));
+    }
+
+    #[test]
+    fn mcp_quality_and_inline_camera_render_and_validation() {
+        let tmp = std::env::temp_dir().join(format!("sculta-mcp-cam-qual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut scene = Scene::new();
+        let code = r#"
+            floor = box(4, 4, 0.2, z0=0) | mat("floor", color=(0.8, 0.8, 0.8), roughness=0.9)
+            ball = sphere(0.7, at=(0, 0, 0.9)) | smooth(60) | mat("gold", color=(0.92, 0.78, 0.45), metallic=1.0, roughness=0.1)
+        "#;
+        let fast_png = tmp.join("fast.png");
+        let studio_png = tmp.join("studio.png");
+        let cam_persp_png = tmp.join("cam_persp.png");
+        let cam_ortho_png = tmp.join("cam_ortho.png");
+
+        // 1. eval with quality="fast" (default) vs export with quality="studio" produce distinct PNGs.
+        let r_fast = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({
+                "code": code,
+                "out": [fast_png.to_str().unwrap()],
+                "scene": true,
+                "size": 128,
+                "view": "iso"
+            }),
+        );
+        assert!(!r_fast.is_error, "{}", r_fast.text);
+        assert_eq!(r_fast.png_blocks.len(), 1);
+        let fast_bytes = std::fs::read(&fast_png).unwrap();
+
+        let r_studio = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({
+                "path": studio_png.to_str().unwrap(),
+                "scene": true,
+                "size": 128,
+                "view": "iso",
+                "quality": "studio"
+            }),
+        );
+        assert!(!r_studio.is_error, "{}", r_studio.text);
+        assert!(r_studio.text.contains("quality=studio"), "{}", r_studio.text);
+        assert_eq!(r_studio.png_blocks.len(), 1);
+        let studio_bytes = std::fs::read(&studio_png).unwrap();
+        assert_ne!(fast_bytes, studio_bytes, "Studio render must differ from Fast render");
+
+        // 2. Inline perspective camera via eval(out=[...]) with quality="studio" + null size/view.
+        let r_cam_p = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({
+                "code": "clearance(floor, ball)",
+                "out": [cam_persp_png.to_str().unwrap()],
+                "scene": true,
+                "quality": "studio",
+                "size": null,
+                "view": null,
+                "camera": {
+                    "eye": [3.0, -4.0, 2.5],
+                    "target": [0.0, 0.0, 0.6],
+                    "up": [0.0, 0.0, 1.0],
+                    "width": 160,
+                    "height": 96,
+                    "fov_y_degrees": 42.0
+                }
+            }),
+        );
+        assert!(!r_cam_p.is_error, "{}", r_cam_p.text);
+        assert!(r_cam_p.text.contains("160x96 scene camera preview"), "{}", r_cam_p.text);
+        assert!(r_cam_p.text.contains("quality=studio"), "{}", r_cam_p.text);
+        let persp_bytes = std::fs::read(&cam_persp_png).unwrap();
+        assert_eq!(png_dimensions(&persp_bytes), Some((160, 96)));
+        assert_eq!(r_cam_p.png_blocks, vec![persp_bytes]);
+
+        // 3. Inline orthographic camera via export on single part with quality="fast".
+        let r_cam_o = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({
+                "path": cam_ortho_png.to_str().unwrap(),
+                "part": "ball",
+                "quality": "fast",
+                "camera": {
+                    "eye": [0.0, -3.0, 0.9],
+                    "target": [0.0, 0.0, 0.9],
+                    "up": [0.0, 0.0, 1.0],
+                    "width": 120,
+                    "height": 80,
+                    "ortho_height": 2.2
+                }
+            }),
+        );
+        assert!(!r_cam_o.is_error, "{}", r_cam_o.text);
+        assert!(r_cam_o.text.contains("120x80 camera preview"), "{}", r_cam_o.text);
+        assert_eq!(png_dimensions(&std::fs::read(&cam_ortho_png).unwrap()), Some((120, 80)));
+
+        // 4. Strict pre-eval validation rejects bad quality, OOM dimensions, zero/collinear/non-finite
+        //    vectors, unknown fields, and size/view conflicts WITHOUT mutating the scene or writing files.
+        let rev_before = scene.revision();
+        let bad_png = tmp.join("should_not_exist.png");
+        let valid_cam = json!({
+            "eye": [0.0, -3.0, 1.0],
+            "target": [0.0, 0.0, 0.0],
+            "up": [0.0, 0.0, 1.0],
+            "width": 128,
+            "height": 128,
+            "fov_y_degrees": 45.0
+        });
+        let invalid_cases = vec![
+            json!({ "quality": "ultra" }),
+            json!({ "quality": 2 }),
+            json!({ "camera": "cam.json" }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 0, "height": 128, "fov_y_degrees": 45 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 2049, "height": 128, "fov_y_degrees": 45 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 999999, "fov_y_degrees": 45 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128.5, "height": 128, "fov_y_degrees": 45 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": "128", "height": 128, "fov_y_degrees": 45 } }),
+            json!({ "camera": { "eye": [1,1,1], "target": [1,1,1], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 45 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,0], "width": 128, "height": 128, "fov_y_degrees": 45 } }),
+            json!({ "camera": { "eye": [0,0,-3], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 45 } }),
+            json!({ "camera": { "eye": [1e308,0,0], "target": [-1e308,0,0], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 45 } }),
+            json!({ "camera": { "eye": [1e200,0,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 45 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1e200], "width": 128, "height": 128, "fov_y_degrees": 45 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 45, "ortho_height": 2.0 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 180.0 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 1e-13 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "ortho_height": 1e-13 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "ortho_height": -1.0 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 45, "extra": 1 } }),
+            json!({ "camera": valid_cam, "size": 128 }),
+            json!({ "camera": valid_cam, "view": "iso" }),
+        ];
+        for mut extra in invalid_cases {
+            let mut eval_args = extra.clone();
+            eval_args["code"] = json!("should_not_exist = box(1,1,1)");
+            eval_args["out"] = json!([bad_png.to_str().unwrap()]);
+            let re = handle_tool_call(&mut scene, "eval", &eval_args);
+            assert!(re.is_error, "expected eval error for {eval_args}, got: {}", re.text);
+            assert_eq!(scene.revision(), rev_before, "refused eval must not mutate scene: {eval_args}");
+            assert!(scene.get_part("should_not_exist").is_err());
+
+            extra["path"] = json!(bad_png.to_str().unwrap());
+            let rx = handle_tool_call(&mut scene, "export", &extra);
+            assert!(rx.is_error, "expected export error for {extra}, got: {}", rx.text);
+            assert!(!bad_png.exists(), "refused export must not write file: {extra}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fused_eval_out_emits_sync_status_after_export_and_render() {
+        let tmp = std::env::temp_dir().join(format!("sculta-mcp-sync-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p_png = tmp.join("preview.png");
+        let p_glb = tmp.join("part.glb");
+
+        let mut scene = Scene::new();
+        // r1: initial fused eval + render + export -> clean, no sync line.
+        let r1 = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({
+                "code": "p = box(1, 1, 1)",
+                "out": [p_png.to_str().unwrap(), p_glb.to_str().unwrap()],
+                "size": 128,
+                "view": "iso"
+            }),
+        );
+        assert!(!r1.is_error, "{}", r1.text);
+        assert!(!r1.text.contains("sync:"), "{}", r1.text);
+
+        // r2: mutating fused eval that updates BOTH render and export must NOT emit stale sync.
+        let r2 = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({
+                "code": "p = box(2, 1, 1)",
+                "out": [p_png.to_str().unwrap(), p_glb.to_str().unwrap()],
+                "size": 128,
+                "view": "iso"
+            }),
+        );
+        assert!(!r2.is_error, "{}", r2.text);
+        assert!(
+            !r2.text.contains("sync:") && !r2.text.contains("stale"),
+            "fused eval refreshing both render and export must not print stale sync:\n{}",
+            r2.text
+        );
+        assert!(!scene.is_stale_since_render() && !scene.is_stale_since_export());
+
+        // r3: mutating fused eval that only renders PNG must report render=r3(ok) and export=r2(stale) AFTER OK rendered.
+        let r3 = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({
+                "code": "p = box(3, 1, 1)",
+                "out": [p_png.to_str().unwrap()],
+                "size": 128,
+                "view": "iso"
+            }),
+        );
+        assert!(!r3.is_error, "{}", r3.text);
+        assert!(!r3.text.contains("render=r2(stale)"), "{}", r3.text);
+        let ok_pos = r3.text.find("OK rendered").expect("OK rendered line");
+        let sync_pos = r3
+            .text
+            .find("sync: rev=r3 render=r3(ok) export=r2(stale)")
+            .expect("post-render sync line");
+        assert!(sync_pos > ok_pos, "sync line must follow export receipts:\n{}", r3.text);
+
+        // r4: mutating fused eval that only exports GLB must report render=r3(stale) and export=r4(ok) AFTER OK exported.
+        let r4 = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({
+                "code": "p = box(4, 1, 1)",
+                "out": [p_glb.to_str().unwrap()]
+            }),
+        );
+        assert!(!r4.is_error, "{}", r4.text);
+        let exp_pos = r4.text.find("OK exported").expect("OK exported line");
+        let sync_pos4 = r4
+            .text
+            .find("sync: rev=r4 render=r3(stale) export=r4(ok)")
+            .expect("post-export sync line");
+        assert!(sync_pos4 > exp_pos, "sync line must follow export receipts:\n{}", r4.text);
+
+        // r5: partial fused eval failure (PNG ok, bad extension fails) reports render=r5(ok) and export=r4(stale) AFTER ERR.
+        let r5 = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({
+                "code": "p = box(5, 1, 1)",
+                "out": [p_png.to_str().unwrap(), tmp.join("bad.xyz").to_str().unwrap()],
+                "size": 128,
+                "view": "iso"
+            }),
+        );
+        assert!(r5.is_error, "{}", r5.text);
+        assert!(!r5.text.contains("render=r3(stale)"), "{}", r5.text);
+        let err_pos = r5.text.find("ERR: export").expect("ERR export line");
+        let sync_pos5 = r5
+            .text
+            .find("sync: rev=r5 render=r5(ok) export=r4(stale)")
+            .expect("post-partial-failure sync line");
+        assert!(sync_pos5 > err_pos, "sync line must follow partial error:\n{}", r5.text);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extreme_camera_and_rasterizer_overflow_fail_without_overwriting_png_or_marking_rendered() {
+        let tmp = std::env::temp_dir().join(format!("sculta-mcp-cam-overflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let existing_png = tmp.join("existing.png");
+        let sentinel = b"SENTINEL_PNG_BYTES";
+        std::fs::write(&existing_png, sentinel).unwrap();
+
+        let mut scene = Scene::new();
+        // Establish initial render at r1, then mutate to r2 so render is stale.
+        let init_png = tmp.join("init.png");
+        let r1 = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": "p = box(1, 1, 1)", "out": [init_png.to_str().unwrap()], "size": 64, "view": "iso" }),
+        );
+        assert!(!r1.is_error, "{}", r1.text);
+        let r2 = handle_tool_call(&mut scene, "eval", &json!({ "code": "p = box(1, 1, 1)" }));
+        assert!(!r2.is_error, "{}", r2.text);
+        assert!(scene.is_stale_since_render());
+        let rev_r2 = scene.revision();
+
+        // 1. Extreme near-zero ortho_height and fov_y_degrees (1e-13) rejected across both qualities
+        //    and both eval/export without mutating scene, overwriting PNG, or calling mark_rendered.
+        for quality in ["fast", "studio"] {
+            for proj in [
+                json!({ "ortho_height": 1e-13 }),
+                json!({ "fov_y_degrees": 1e-13 }),
+            ] {
+                let mut cam = json!({
+                    "eye": [0.0, -3.0, 0.0],
+                    "target": [0.0, 0.0, 0.0],
+                    "up": [0.0, 0.0, 1.0],
+                    "width": 64,
+                    "height": 64
+                });
+                for (k, v) in proj.as_object().unwrap() {
+                    cam[k] = v.clone();
+                }
+
+                let re = handle_tool_call(
+                    &mut scene,
+                    "eval",
+                    &json!({
+                        "code": "p = box(2, 2, 2)",
+                        "out": [existing_png.to_str().unwrap()],
+                        "quality": quality,
+                        "camera": cam
+                    }),
+                );
+                assert!(re.is_error, "eval {quality} {proj} must fail: {}", re.text);
+                assert_eq!(scene.revision(), rev_r2);
+                assert!(scene.is_stale_since_render());
+                assert_eq!(std::fs::read(&existing_png).unwrap(), sentinel);
+
+                let rx = handle_tool_call(
+                    &mut scene,
+                    "export",
+                    &json!({
+                        "path": existing_png.to_str().unwrap(),
+                        "quality": quality,
+                        "camera": cam
+                    }),
+                );
+                assert!(rx.is_error, "export {quality} {proj} must fail: {}", rx.text);
+                assert!(scene.is_stale_since_render());
+                assert_eq!(std::fs::read(&existing_png).unwrap(), sentinel);
+            }
+        }
+
+        // 2. Valid camera projecting a huge mesh past TriCoverage's snap range must fail in both
+        //    Fast and Studio modes without overwriting PNG or clearing render staleness.
+        let r3 = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": "huge = box(1e15, 1e15, 1e15)" }),
+        );
+        assert!(!r3.is_error, "{}", r3.text);
+        assert!(scene.is_stale_since_render());
+        for quality in ["fast", "studio"] {
+            for proj in [
+                json!({ "ortho_height": 1.0 }),
+                json!({ "fov_y_degrees": 45.0 }),
+            ] {
+                let mut cam = json!({
+                    "eye": [0.0, -3.0, 0.0],
+                    "target": [0.0, 0.0, 0.0],
+                    "up": [0.0, 0.0, 1.0],
+                    "width": 64,
+                    "height": 64
+                });
+                for (k, v) in proj.as_object().unwrap() {
+                    cam[k] = v.clone();
+                }
+                let rx = handle_tool_call(
+                    &mut scene,
+                    "export",
+                    &json!({
+                        "path": existing_png.to_str().unwrap(),
+                        "part": "huge",
+                        "quality": quality,
+                        "camera": cam
+                    }),
+                );
+                assert!(rx.is_error, "huge export {quality} {proj} must fail: {}", rx.text);
+                assert!(scene.is_stale_since_render(), "failed render must not mark_rendered");
+                assert_eq!(std::fs::read(&existing_png).unwrap(), sentinel);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
