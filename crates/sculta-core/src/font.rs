@@ -79,14 +79,14 @@ impl<'a> Sfnt<'a> {
         let magic = data
             .get(..4)
             .ok_or_else(|| "expected a TrueType .ttf or .ttc font".to_string())?;
-        let (ttc_header_len, dir_offset) = match magic {
+        let (forbidden_dirs, dir_offset) = match magic {
             b"\0\x01\0\0" | b"true" => {
                 if font_index != 0 {
                     return Err(format!(
                         "standalone TrueType .ttf only has font index 0 (got {font_index})"
                     ));
                 }
-                (0usize, 0usize)
+                (Vec::new(), 0usize)
             }
             b"ttcf" => {
                 let major = file.word(4)?;
@@ -116,22 +116,41 @@ impl<'a> Sfnt<'a> {
                         "TTC font index {font_index} out of range (collection has {num_fonts} fonts)"
                     ));
                 }
-                let entry_offset = 12usize
-                    .checked_add(
-                        font_index
-                            .checked_mul(4)
-                            .ok_or("TTC font index overflow")?,
-                    )
-                    .ok_or("TTC font index overflow")?;
-                let offset = file.long(entry_offset)?;
-                if offset < header_len {
-                    return Err("TTC invalid font directory offset".into());
+                // Validate every TTC member directory header and collect all forbidden directory spans
+                // so no table record in the selected face can overlap the TTC header or any face's directory.
+                let mut forbidden = Vec::with_capacity(num_fonts + 1);
+                forbidden.push((0usize, header_len));
+                let mut selected_offset = 0usize;
+                for fi in 0..num_fonts {
+                    let entry_offset = 12usize
+                        .checked_add(fi.checked_mul(4).ok_or("TTC font index overflow")?)
+                        .ok_or("TTC font index overflow")?;
+                    let off = file.long(entry_offset)?;
+                    if off < header_len {
+                        return Err("TTC invalid font directory offset".into());
+                    }
+                    let hdr = file.slice(off, 12)?;
+                    let nt = hdr.word(4)? as usize;
+                    if nt == 0 || nt > MAX_SFNT_TABLES {
+                        return Err("TTF invalid table count".into());
+                    }
+                    let rlen = nt.checked_mul(16).ok_or("TTF table directory overflow")?;
+                    let dlen = 12usize
+                        .checked_add(rlen)
+                        .ok_or("TTF table directory overflow")?;
+                    file.slice(off, dlen)?;
+                    let dend = off
+                        .checked_add(dlen)
+                        .ok_or("TTF table directory overflow")?;
+                    forbidden.push((off, dend));
+                    if fi == font_index {
+                        if !matches!(hdr.slice(0, 4)?.0, b"\0\x01\0\0" | b"true") {
+                            return Err("TTC member is not a TrueType (glyf) font".into());
+                        }
+                        selected_offset = off;
+                    }
                 }
-                let sfnt_tag = file.slice(offset, 4)?.0;
-                if !matches!(sfnt_tag, b"\0\x01\0\0" | b"true") {
-                    return Err("TTC member is not a TrueType (glyf) font".into());
-                }
-                (header_len, offset)
+                (forbidden, selected_offset)
             }
             _ => return Err("expected a TrueType .ttf or .ttc font".into()),
         };
@@ -151,6 +170,12 @@ impl<'a> Sfnt<'a> {
         let dir_end = dir_offset
             .checked_add(dir_len)
             .ok_or("TTF table directory overflow")?;
+        let mut forbidden = forbidden_dirs;
+        if forbidden.is_empty() {
+            forbidden.push((dir_offset, dir_end));
+        }
+
+        let mut table_ranges: Vec<(usize, usize)> = Vec::with_capacity(num_tables);
         for i in 0..num_tables {
             let record = dir.slice(12 + i * 16, 16)?;
             let table_off = record.long(8)?;
@@ -159,13 +184,21 @@ impl<'a> Sfnt<'a> {
                 .checked_add(table_len)
                 .ok_or("TTF table offset overflow")?;
             file.slice(table_off, table_len)?;
-            if table_off < ttc_header_len {
-                return Err("TTF table overlaps TTC header".into());
+            for &(r_start, r_end) in &forbidden {
+                if (table_off >= r_start && table_off < r_end)
+                    || (table_off < r_end && table_end > r_start)
+                {
+                    return Err("TTF table overlaps header or directory".into());
+                }
             }
-            if (table_off >= dir_offset && table_off < dir_end)
-                || (table_off < dir_end && table_end > dir_offset)
-            {
-                return Err("TTF table overlaps SFNT directory".into());
+            table_ranges.push((table_off, table_end));
+        }
+        // Reject intra-face overlapping table byte ranges (legitimate cross-face sharing in a TTC
+        // is unaffected because only the selected face's own table records are checked here).
+        table_ranges.sort_unstable();
+        for pair in table_ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err("TTF overlapping table records".into());
             }
         }
         Ok(Self {

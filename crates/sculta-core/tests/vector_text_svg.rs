@@ -561,7 +561,7 @@ fn truetype_collection_malformed_and_truncated_rejected() {
         // Table starting before font 1's SFNT directory and extending into it must be rejected.
         let ttc2 = ttc_fixture(2, &[&font0, &font0]);
         let dir1_off = u32::from_be_bytes([ttc2[16], ttc2[17], ttc2[18], ttc2[19]]);
-        let mut bad_span = ttc2;
+        let mut bad_span = ttc2.clone();
         let rec_pos = dir1_off as usize + 12;
         // Point table 0 of face 1 to start 8 bytes before dir1_off with length 32 (crosses into dir1).
         bad_span[rec_pos + 8..rec_pos + 12].copy_from_slice(&(dir1_off - 8).to_be_bytes());
@@ -570,6 +570,75 @@ fn truetype_collection_malformed_and_truncated_rejected() {
             TrueTypeFont::from_bytes_index(&bad_span, 1).is_err(),
             "accepted TTC table spanning across SFNT directory"
         );
+
+        // Extending face 0's `head` length to overlap another table in face 0 must be rejected.
+        {
+            let mut bad_intra = font0.clone();
+            // Table 0 (`head`) has len 54 and is immediately followed by table 1 (`maxp`); grow len to 60.
+            bad_intra[24..28].copy_from_slice(&60u32.to_be_bytes());
+            assert!(
+                TrueTypeFont::from_bytes(&bad_intra).is_err(),
+                "accepted intra-face overlapping table records"
+            );
+        }
+
+        // Extending face 0's `head` length so it reaches into face 1's SFNT directory must be rejected.
+        {
+            let mut bad_cross = ttc2;
+            let dir0_off = u32::from_be_bytes([bad_cross[12], bad_cross[13], bad_cross[14], bad_cross[15]]);
+            let head_off = u32::from_be_bytes([
+                bad_cross[dir0_off as usize + 20],
+                bad_cross[dir0_off as usize + 21],
+                bad_cross[dir0_off as usize + 22],
+                bad_cross[dir0_off as usize + 23],
+            ]);
+            let big_len = (dir1_off - head_off) + 16;
+            bad_cross[dir0_off as usize + 24..dir0_off as usize + 28]
+                .copy_from_slice(&big_len.to_be_bytes());
+            assert!(
+                TrueTypeFont::from_bytes(&bad_cross).is_err(),
+                "accepted face 0 table overlapping face 1 SFNT directory"
+            );
+        }
+
+        // Legitimate cross-face table sharing in a TTC (both faces pointing to identical shared table
+        // byte ranges while each face has its own non-overlapping directory) must succeed.
+        {
+            let num_tables = u16::from_be_bytes([font0[4], font0[5]]) as usize;
+            let dir_size = 12 + num_tables * 16;
+            let header_len = 12 + 2 * 4 + 12; // v2 TTC with 2 faces
+            let dir0 = header_len;
+            let dir1 = dir0 + dir_size;
+            let data_base = dir1 + dir_size;
+            let mut shared = Vec::new();
+            shared.extend_from_slice(b"ttcf");
+            shared.extend_from_slice(&2u16.to_be_bytes());
+            shared.extend_from_slice(&0u16.to_be_bytes());
+            shared.extend_from_slice(&2u32.to_be_bytes());
+            shared.extend_from_slice(&(dir0 as u32).to_be_bytes());
+            shared.extend_from_slice(&(dir1 as u32).to_be_bytes());
+            shared.extend_from_slice(&[0u8; 12]);
+            let mut reloc_dir = font0[..dir_size].to_vec();
+            for i in 0..num_tables {
+                let rec = 12 + i * 16;
+                let old_off = u32::from_be_bytes([
+                    reloc_dir[rec + 8],
+                    reloc_dir[rec + 9],
+                    reloc_dir[rec + 10],
+                    reloc_dir[rec + 11],
+                ]) as usize;
+                let new_off = (old_off - dir_size + data_base) as u32;
+                reloc_dir[rec + 8..rec + 12].copy_from_slice(&new_off.to_be_bytes());
+            }
+            shared.extend_from_slice(&reloc_dir);
+            shared.extend_from_slice(&reloc_dir);
+            shared.extend_from_slice(&font0[dir_size..]);
+            for idx in [0usize, 1] {
+                let f = TrueTypeFont::from_bytes_index(&shared, idx)
+                    .expect("shared-table TTC face should parse");
+                assert_eq!(f.glyph_index('回').expect("glyph"), 2);
+            }
+        }
     }
 }
 

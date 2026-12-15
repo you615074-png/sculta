@@ -2975,12 +2975,12 @@ fn detect_glb_unit(glb_bytes: &[u8]) -> Unit {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn tag_blend_collapse_pairs<'a>(glb_bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+fn tag_blend_collapse_pairs<'a>(glb_bytes: &'a [u8]) -> (std::borrow::Cow<'a, [u8]>, Option<String>) {
     use serde_json::Value;
     use std::borrow::Cow;
 
     if glb_bytes.len() < 20 || &glb_bytes[0..4] != b"glTF" || &glb_bytes[16..20] != b"JSON" {
-        return Cow::Borrowed(glb_bytes);
+        return (Cow::Borrowed(glb_bytes), None);
     }
     let json_len =
         u32::from_le_bytes([glb_bytes[12], glb_bytes[13], glb_bytes[14], glb_bytes[15]]) as usize;
@@ -2988,17 +2988,17 @@ fn tag_blend_collapse_pairs<'a>(glb_bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8
         .checked_add(json_len)
         .filter(|&end| end <= glb_bytes.len())
     else {
-        return Cow::Borrowed(glb_bytes);
+        return (Cow::Borrowed(glb_bytes), None);
     };
     let Ok(root) = serde_json::from_slice::<Value>(&glb_bytes[20..json_end]) else {
-        return Cow::Borrowed(glb_bytes);
+        return (Cow::Borrowed(glb_bytes), None);
     };
     let Some(nodes) = root.get("nodes").and_then(Value::as_array) else {
-        return Cow::Borrowed(glb_bytes);
+        return (Cow::Borrowed(glb_bytes), None);
     };
     let n = nodes.len();
     if n == 0 {
-        return Cow::Borrowed(glb_bytes);
+        return (Cow::Borrowed(glb_bytes), None);
     }
 
     // Collect roots from the active glTF scene (falling back to all scene roots if omitted).
@@ -3111,8 +3111,54 @@ fn tag_blend_collapse_pairs<'a>(glb_bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8
     }
 
     if pairs.is_empty() {
-        return Cow::Borrowed(glb_bytes);
+        return (Cow::Borrowed(glb_bytes), None);
     }
+
+    // Choose a temporary extras key prefix guaranteed absent from every node in the source GLB
+    // so user-authored custom properties are never misinterpreted or deleted.
+    let mut existing_keys: BTreeSet<&str> = BTreeSet::new();
+    for node in nodes {
+        if let Some(obj) = node.get("extras").and_then(Value::as_object) {
+            for k in obj.keys() {
+                existing_keys.insert(k.as_str());
+            }
+        }
+    }
+    let mut salt = 0u64;
+    let prefix = loop {
+        let cand = format!("__sculta_bridge_k{salt}_");
+        if !existing_keys.iter().any(|k| k.starts_with(&cand)) {
+            break cand;
+        }
+        salt += 1;
+    };
+
+    // Track any other node originally named `<stem>.NNN` for a collapsed `<stem>` so Blender's
+    // import-time bump (e.g. `Gear.001` -> `Gear.002` while duplicate `Gear` held `Gear.001`)
+    // is restored cleanly once the collapse frees `<stem>.001`.
+    let collapsed_stems: BTreeSet<&str> = pairs.iter().map(|(_, _, name)| name.as_str()).collect();
+    let mut restore_names: Vec<(usize, String)> = Vec::new();
+    for o in 0..n {
+        if !visited[o] || used[o] {
+            continue;
+        }
+        let Some(oname) = node_name(o) else {
+            continue;
+        };
+        if let Some((stem, suf)) = oname.rsplit_once('.') {
+            if suf.len() == 3
+                && suf.bytes().all(|b| b.is_ascii_digit())
+                && collapsed_stems.contains(stem)
+            {
+                restore_names.push((o, oname.to_owned()));
+            }
+        }
+    }
+
+    let k_empty = format!("{prefix}empty");
+    let k_mesh = format!("{prefix}mesh");
+    let k_name = format!("{prefix}name");
+    let k_orig = format!("{prefix}orig");
 
     match crate::export_opts::patch_glb_json(glb_bytes, |doc| {
         let Some(nodes) = doc.get_mut("nodes").and_then(Value::as_array_mut) else {
@@ -3124,32 +3170,41 @@ fn tag_blend_collapse_pairs<'a>(glb_bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8
                 if !enode["extras"].is_object() {
                     enode["extras"] = serde_json::json!({});
                 }
-                enode["extras"]["_sculta_collapse_empty"] = serde_json::json!(pid);
-                enode["extras"]["_sculta_collapse_name"] = serde_json::json!(orig_name);
+                enode["extras"][&k_empty] = serde_json::json!(pid);
+                enode["extras"][&k_name] = serde_json::json!(orig_name);
             }
             if let Some(mnode) = nodes.get_mut(*m) {
                 if !mnode["extras"].is_object() {
                     mnode["extras"] = serde_json::json!({});
                 }
-                mnode["extras"]["_sculta_collapse_mesh"] = serde_json::json!(pid);
+                mnode["extras"][&k_mesh] = serde_json::json!(pid);
+            }
+        }
+        for (o, orig_o_name) in &restore_names {
+            if let Some(onode) = nodes.get_mut(*o) {
+                if !onode["extras"].is_object() {
+                    onode["extras"] = serde_json::json!({});
+                }
+                onode["extras"][&k_orig] = serde_json::json!(orig_o_name);
             }
         }
     }) {
-        Ok(patched) => Cow::Owned(patched),
-        Err(_) => Cow::Borrowed(glb_bytes),
+        Ok(patched) => (Cow::Owned(patched), Some(prefix)),
+        Err(_) => (Cow::Borrowed(glb_bytes), None),
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn build_blend_bridge_script(unit: Unit) -> String {
     let (system, length_unit, scale_length) = blender_unit_settings(unit);
-    // File paths are passed via argv after `--` (never interpolated into Python source).
+    // File paths and bridge tag prefix are passed via argv after `--` (never interpolated into Python source).
     // Only static enum/numeric literals for Blender `unit_settings` are substituted here.
     let mut script = format!(
         "import sys, bpy\n\
 from mathutils import Matrix\n\
 args = sys.argv[sys.argv.index('--') + 1:]\n\
 glb_path, out_path = args[0], args[1]\n\
+tag_prefix = args[2] if len(args) > 2 else ''\n\
 bpy.ops.wm.read_factory_settings(use_empty=True)\n\
 u = bpy.context.scene.unit_settings\n\
 u.system = '{system}'\n\
@@ -3162,59 +3217,76 @@ bpy.ops.import_scene.gltf(filepath=glb_path)\n"
     recon = Matrix.LocRotScale(*mat.decompose())
     return max(abs(mat[r][c] - recon[r][c]) for r in range(4) for c in range(4)) <= 1e-4
 
-bpy.context.view_layer.update()
-empties = {}
-meshes = {}
-for obj in list(bpy.data.objects):
-    if obj.type == 'EMPTY' and '_sculta_collapse_empty' in obj:
-        empties[int(obj['_sculta_collapse_empty'])] = obj
-    if obj.type == 'MESH' and '_sculta_collapse_mesh' in obj:
-        meshes[int(obj['_sculta_collapse_mesh'])] = obj
+if tag_prefix:
+    k_empty = tag_prefix + 'empty'
+    k_mesh = tag_prefix + 'mesh'
+    k_name = tag_prefix + 'name'
+    k_orig = tag_prefix + 'orig'
 
-for pid in sorted(empties.keys()):
-    empty = empties[pid]
-    target = meshes.get(pid)
-    if target is None or empty.name not in bpy.data.objects or target.name not in bpy.data.objects:
-        continue
-    if target.parent != empty and target.parent != empty.parent:
-        continue
-    w_empty = empty.matrix_world.copy()
-    wm = target.matrix_world.copy()
-    if abs(wm.determinant()) <= 1e-12:
-        continue
-    ep = empty.parent
-    wp_inv = None
-    if target.parent == empty:
-        if ep is not None:
-            wp = ep.matrix_world.copy()
-            if abs(wp.determinant()) <= 1e-12:
-                continue
-            wp_inv = wp.inverted()
-        elif not _is_trs_lossless(wm):
-            continue
-    wm_inv = wm.inverted()
-    others = [(c, c.matrix_parent_inverse.copy()) for c in empty.children if c is not target]
-    old_t_pinv = target.matrix_parent_inverse.copy()
-    clean_name = empty.get('_sculta_collapse_name') or target.name
-    if target.parent == empty:
-        target.parent = ep
-        if ep is not None:
-            target.matrix_parent_inverse = wp_inv @ w_empty @ old_t_pinv
-        else:
-            target.matrix_parent_inverse = Matrix.Identity(4)
-            target.matrix_basis = wm
-    for c, old_pinv in others:
-        c.parent = target
-        c.matrix_parent_inverse = wm_inv @ w_empty @ old_pinv
-    bpy.data.objects.remove(empty, do_unlink=True)
-    if target.name != clean_name and clean_name not in bpy.data.objects:
-        target.name = clean_name
     bpy.context.view_layer.update()
+    empties = {}
+    meshes = {}
+    for obj in list(bpy.data.objects):
+        if obj.type == 'EMPTY' and k_empty in obj and isinstance(obj[k_empty], int):
+            empties[int(obj[k_empty])] = obj
+        if obj.type == 'MESH' and k_mesh in obj and isinstance(obj[k_mesh], int):
+            meshes[int(obj[k_mesh])] = obj
 
-for obj in bpy.data.objects:
-    for key in ('_sculta_collapse_empty', '_sculta_collapse_mesh', '_sculta_collapse_name'):
-        if key in obj:
-            del obj[key]
+    for pid in sorted(empties.keys()):
+        empty = empties[pid]
+        target = meshes.get(pid)
+        if target is None or empty.name not in bpy.data.objects or target.name not in bpy.data.objects:
+            continue
+        if target.parent != empty and target.parent != empty.parent:
+            continue
+        w_empty = empty.matrix_world.copy()
+        wm = target.matrix_world.copy()
+        if abs(wm.determinant()) <= 1e-12:
+            continue
+        ep = empty.parent
+        wp_inv = None
+        if target.parent == empty:
+            if ep is not None:
+                wp = ep.matrix_world.copy()
+                if abs(wp.determinant()) <= 1e-12:
+                    continue
+                wp_inv = wp.inverted()
+            elif not _is_trs_lossless(wm):
+                continue
+        wm_inv = wm.inverted()
+        others = [(c, c.matrix_parent_inverse.copy()) for c in empty.children if c is not target]
+        old_t_pinv = target.matrix_parent_inverse.copy()
+        raw_clean = empty.get(k_name)
+        clean_name = raw_clean if isinstance(raw_clean, str) and raw_clean else target.name
+        if target.parent == empty:
+            target.parent = ep
+            if ep is not None:
+                target.matrix_parent_inverse = wp_inv @ w_empty @ old_t_pinv
+            else:
+                target.matrix_parent_inverse = Matrix.Identity(4)
+                target.matrix_basis = wm
+        for c, old_pinv in others:
+            c.parent = target
+            c.matrix_parent_inverse = wm_inv @ w_empty @ old_pinv
+        bpy.data.objects.remove(empty, do_unlink=True)
+        if target.name != clean_name and clean_name not in bpy.data.objects:
+            target.name = clean_name
+        bpy.context.view_layer.update()
+
+    # Restore original `<stem>.NNN` names on unrelated objects displaced by Blender's import suffixing.
+    to_restore = []
+    for obj in list(bpy.data.objects):
+        if k_orig in obj and isinstance(obj[k_orig], str):
+            to_restore.append((obj[k_orig], obj.name, obj))
+    to_restore.sort(key=lambda item: (item[0], item[1]))
+    for desired, _, obj in to_restore:
+        if obj.name != desired and desired not in bpy.data.objects:
+            obj.name = desired
+
+    for obj in bpy.data.objects:
+        for key in (k_empty, k_mesh, k_name, k_orig):
+            if key in obj:
+                del obj[key]
 
 bpy.ops.wm.save_as_mainfile(filepath=out_path)
 "#,
@@ -3268,11 +3340,12 @@ pub fn write_blend_from_glb_bytes_with_unit(
         std::process::id(),
         seq
     ));
-    let tagged_glb = tag_blend_collapse_pairs(glb_bytes);
+    let (tagged_glb, tag_prefix) = tag_blend_collapse_pairs(glb_bytes);
     std::fs::write(&tmp_glb, tagged_glb.as_ref())
         .map_err(|e| format!("write temp glb {}: {e}", tmp_glb.display()))?;
 
     let py = build_blend_bridge_script(unit);
+    let tag_prefix_arg = tag_prefix.as_deref().unwrap_or("");
 
     let candidates: Vec<String> = match std::env::var("BLENDER_BIN") {
         Ok(v) if !v.trim().is_empty() => vec![v],
@@ -3313,6 +3386,7 @@ pub fn write_blend_from_glb_bytes_with_unit(
             ])
             .arg(&tmp_glb)
             .arg(&abs_out)
+            .arg(tag_prefix_arg)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -3734,8 +3808,12 @@ mod tests {
         )
         .expect("mixed scene glb");
 
-        // Verify explicit GLB tagging: Helmet pair is tagged, Gear / Gear.001 is NOT tagged.
-        let tagged = tag_blend_collapse_pairs(&glb);
+        // Verify explicit GLB tagging: Helmet pair is tagged with a fresh prefix; Gear / Gear.001 is NOT tagged.
+        let (tagged, prefix) = tag_blend_collapse_pairs(&glb);
+        let prefix = prefix.expect("expected fresh tag prefix");
+        let k_empty = format!("{prefix}empty");
+        let k_mesh = format!("{prefix}mesh");
+        let k_name = format!("{prefix}name");
         let doc = parse_glb_json(&tagged);
         let gltf_nodes = doc["nodes"].as_array().unwrap();
         let helmet_empty = gltf_nodes
@@ -3746,11 +3824,8 @@ mod tests {
             .iter()
             .find(|n| n["name"] == "Helmet" && n.get("mesh").is_some())
             .expect("Helmet MESH");
-        assert_eq!(
-            helmet_empty["extras"]["_sculta_collapse_empty"],
-            helmet_mesh["extras"]["_sculta_collapse_mesh"]
-        );
-        assert_eq!(helmet_empty["extras"]["_sculta_collapse_name"], "Helmet");
+        assert_eq!(helmet_empty["extras"][&k_empty], helmet_mesh["extras"][&k_mesh]);
+        assert_eq!(helmet_empty["extras"][&k_name], "Helmet");
 
         let gear_empty = gltf_nodes
             .iter()
@@ -3760,8 +3835,8 @@ mod tests {
             .iter()
             .find(|n| n["name"] == "Gear.001" && n.get("mesh").is_some())
             .expect("Gear.001 MESH");
-        assert!(gear_empty.get("extras").and_then(|e| e.get("_sculta_collapse_empty")).is_none());
-        assert!(gear_mesh.get("extras").and_then(|e| e.get("_sculta_collapse_mesh")).is_none());
+        assert!(gear_empty.get("extras").and_then(|e| e.get(&k_empty)).is_none());
+        assert!(gear_mesh.get("extras").and_then(|e| e.get(&k_mesh)).is_none());
 
         // End-to-end Blender verification when Blender is available locally.
         let blender = std::env::var("BLENDER_BIN")
@@ -3793,7 +3868,7 @@ info = {}
 for o in bpy.data.objects:
     sc = [round(x, 4) for x in o.matrix_world.to_scale()]
     tr = [round(x, 4) for x in o.matrix_world.translation]
-    leaked = [k for k in o.keys() if k.startswith('_sculta_collapse_')]
+    leaked = [k for k in o.keys() if k.startswith('__sculta_bridge_')]
     info[o.name] = {'type': o.type, 'parent': o.parent.name if o.parent else None, 'scale': sc, 'trans': tr, 'leaked': leaked}
 print('SCULTA_JSON:' + json.dumps(info, sort_keys=True))
 "#;
@@ -3840,5 +3915,163 @@ print('SCULTA_JSON:' + json.dumps(info, sort_keys=True))
         for (_, obj) in info.as_object().unwrap() {
             assert_eq!(obj["leaked"], serde_json::json!([]));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blend_bridge_preserves_user_extras_and_restores_displaced_dot_001_name() {
+        // Scene with `Gear` EMPTY containing `Gear` (real duplicate pair), `Gear.001` (distinct part),
+        // and `Crest` (carrying user extras that look like internal bridge keys).
+        let gear_main = Arc::new(make_box(2.0, 2.0, 1.0, 1));
+        let gear_sub = Arc::new(make_box(0.8, 0.8, 0.8, 2));
+        let crest = Arc::new(make_box(0.5, 0.5, 0.5, 3));
+        let nodes = [
+            SceneExportNode {
+                name: "Gear",
+                group: Some("Gear"),
+                mesh: &gear_main,
+                trs: Trs::IDENTITY,
+            },
+            SceneExportNode {
+                name: "Gear.001",
+                group: Some("Gear"),
+                mesh: &gear_sub,
+                trs: Trs::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+            },
+            SceneExportNode {
+                name: "Crest",
+                group: Some("Gear"),
+                mesh: &crest,
+                trs: Trs::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+            },
+        ];
+        let raw_glb = write_scene_glb_bytes_with_options(
+            &nodes,
+            Unit::Meter,
+            GlbSceneOptions {
+                deduplicate: false,
+                ..Default::default()
+            },
+        )
+        .expect("gear glb");
+        // Inject user custom extras (including string-valued lookalikes of bridge keys).
+        let glb = crate::export_opts::patch_glb_json(&raw_glb, |doc| {
+            for n in doc["nodes"].as_array_mut().unwrap() {
+                if n["name"] == "Crest" {
+                    n["extras"] = serde_json::json!({
+                        "_sculta_collapse_mesh": "not_an_int",
+                        "__sculta_bridge_k0_mesh": "keep_me",
+                        "user_prop": "preserved"
+                    });
+                }
+            }
+        })
+        .expect("patch extras");
+
+        // Fresh prefix must skip k0 (already present in source extras) and tag Gear.001 for restoration.
+        let (tagged, prefix) = tag_blend_collapse_pairs(&glb);
+        let prefix = prefix.expect("prefix");
+        assert_ne!(prefix, "__sculta_bridge_k0_");
+        let doc = parse_glb_json(&tagged);
+        let gear001 = doc["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "Gear.001")
+            .expect("Gear.001");
+        assert_eq!(gear001["extras"][format!("{prefix}orig")], "Gear.001");
+
+        // Also test an unpaired GLB with colliding string extras (must not fail or delete user extras).
+        let solo_raw = write_glb_bytes_with_unit(&gear_main, true, Unit::Meter).expect("solo glb");
+        let solo_glb = crate::export_opts::patch_glb_json(&solo_raw, |doc| {
+            doc["nodes"][0]["extras"] = serde_json::json!({
+                "_sculta_collapse_mesh": "string_value",
+                "user_tag": "still_here"
+            });
+        })
+        .expect("patch solo extras");
+        assert!(tag_blend_collapse_pairs(&solo_glb).1.is_none());
+
+        let blender = std::env::var("BLENDER_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                #[cfg(target_os = "macos")]
+                {
+                    let mac = "/Applications/Blender.app/Contents/MacOS/Blender";
+                    if Path::new(mac).is_file() {
+                        return Some(mac.to_string());
+                    }
+                }
+                None
+            });
+        let Some(blender_bin) = blender else {
+            return;
+        };
+
+        let out_gear = std::env::temp_dir().join(format!(
+            "sculta_fix3_gear_extras_{}.blend",
+            std::process::id()
+        ));
+        write_blend_from_glb_bytes(&glb, &out_gear).expect("write gear blend");
+
+        let out_solo = std::env::temp_dir().join(format!(
+            "sculta_fix3_solo_extras_{}.blend",
+            std::process::id()
+        ));
+        write_blend_from_glb_bytes(&solo_glb, &out_solo).expect("write solo blend with custom extras");
+
+        let inspect_py = r#"import bpy, json
+info = {}
+for o in bpy.data.objects:
+    extras = {k: o[k] for k in o.keys() if not k.startswith('_RNA_UI') and isinstance(o[k], (str, int, float, bool))}
+    info[o.name] = {'type': o.type, 'parent': o.parent.name if o.parent else None, 'trans': [round(x, 4) for x in o.matrix_world.translation], 'extras': extras}
+print('SCULTA_JSON:' + json.dumps(info, sort_keys=True))
+"#;
+        let out1 = std::process::Command::new(&blender_bin)
+            .args(["--background", "--factory-startup", "--python-exit-code", "1"])
+            .arg(&out_gear)
+            .args(["--python-expr", inspect_py])
+            .output()
+            .expect("inspect gear blend");
+        let _ = std::fs::remove_file(&out_gear);
+        assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+        let line1 = String::from_utf8_lossy(&out1.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("SCULTA_JSON:"))
+            .expect("SCULTA_JSON")
+            .to_owned();
+        let info1: serde_json::Value = serde_json::from_str(&line1).expect("parse json");
+
+        // `Gear` collapsed cleanly; real `Gear.001` restored to `Gear.001` (not stuck at `Gear.002`)!
+        assert!(info1.get("Gear.002").is_none(), "Gear.001 remained stuck at Gear.002: {info1}");
+        assert_eq!(info1["Gear"]["type"], "MESH");
+        assert_eq!(info1["Gear"]["parent"], serde_json::Value::Null);
+        assert_eq!(info1["Gear.001"]["type"], "MESH");
+        assert_eq!(info1["Gear.001"]["parent"], "Gear");
+        assert_eq!(info1["Gear.001"]["trans"], serde_json::json!([2.0, 0.0, 0.0]));
+        assert_eq!(info1["Crest"]["parent"], "Gear");
+        // All user-authored extras on Crest survived intact, and no bridge keys leaked.
+        assert_eq!(info1["Crest"]["extras"]["_sculta_collapse_mesh"], "not_an_int");
+        assert_eq!(info1["Crest"]["extras"]["__sculta_bridge_k0_mesh"], "keep_me");
+        assert_eq!(info1["Crest"]["extras"]["user_prop"], "preserved");
+        assert!(info1["Gear.001"]["extras"].as_object().unwrap().is_empty());
+
+        let out2 = std::process::Command::new(&blender_bin)
+            .args(["--background", "--factory-startup", "--python-exit-code", "1"])
+            .arg(&out_solo)
+            .args(["--python-expr", inspect_py])
+            .output()
+            .expect("inspect solo blend");
+        let _ = std::fs::remove_file(&out_solo);
+        assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+        let line2 = String::from_utf8_lossy(&out2.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("SCULTA_JSON:"))
+            .expect("SCULTA_JSON")
+            .to_owned();
+        let info2: serde_json::Value = serde_json::from_str(&line2).expect("parse json");
+        assert_eq!(info2["sculta_mesh"]["extras"]["_sculta_collapse_mesh"], "string_value");
+        assert_eq!(info2["sculta_mesh"]["extras"]["user_tag"], "still_here");
     }
 }

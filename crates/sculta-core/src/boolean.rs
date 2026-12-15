@@ -6239,7 +6239,9 @@ pub fn boolean_batch_certified(
 ) -> Result<(PolyMesh, (bool, bool)), String> {
     if tools.is_empty() {
         let certs = known_a_certs.unwrap_or_else(|| a.certificates());
-        return Ok((a.clone(), certs));
+        let mut out = a.clone();
+        sanitize_face_uvs(&mut out);
+        return Ok((out, certs));
     }
     if tools.len() == 1 {
         return boolean_op_certified(a, known_a_certs, &tools[0], op, b_name, op_id);
@@ -6272,6 +6274,7 @@ fn boolean_batch_owned_certified_inner(
 ) -> Result<(PolyMesh, (bool, bool)), String> {
     let mut acc_certs = known_a_certs.unwrap_or_else(|| acc.certificates());
     if tools.is_empty() {
+        sanitize_face_uvs(&mut acc);
         return Ok((acc, acc_certs));
     }
     if tools.len() == 1 {
@@ -6342,6 +6345,7 @@ fn boolean_batch_owned_certified_inner(
         }
         (acc, acc_certs) = apply_disjoint_group_owned(acc, acc_certs, &group, op, b_name, op_id)?;
     }
+    sanitize_face_uvs(&mut acc);
     Ok((acc, acc_certs))
 }
 
@@ -8050,8 +8054,7 @@ mod tests {
             ks.sort_unstable();
             Some(ks)
         };
-        let mut orig_tris: std::collections::HashMap<[[i64; 3]; 3], [([i64; 3], [f32; 2]); 3]> =
-            std::collections::HashMap::with_capacity(cube768.faces.len());
+        let mut orig_tris = std::collections::HashMap::with_capacity(cube768.faces.len());
         for f in &cube768.faces {
             let k = tri_key(&cube768, f).expect("tri");
             let corners = [
@@ -8131,11 +8134,18 @@ mod tests {
         let mut overlap_box = crate::primitives::make_box(1.0, 1.0, 1.0, 3);
         overlap_box.translate(Vec3::new(0.8, 0.0, 0.0));
 
+        let mut disjoint_box2 = crate::primitives::make_box(1.0, 1.0, 1.0, 2);
+        disjoint_box2.translate(Vec3::new(-10.0, 0.0, 0.0));
+        let disjoint_pair = [disjoint_box.clone(), disjoint_box2];
+
         for (label, expect_surviving_uv, res) in [
             ("empty_diff", true, boolean_op(&malformed_box, &empty, BoolOp::Difference, None, 4).unwrap()),
             ("empty_union", true, boolean_op(&malformed_box, &empty, BoolOp::Union, None, 4).unwrap()),
             ("disjoint_diff", true, boolean_op(&malformed_box, &disjoint_box, BoolOp::Difference, None, 4).unwrap()),
             ("disjoint_union", true, boolean_op(&malformed_box, &disjoint_box, BoolOp::Union, None, 4).unwrap()),
+            ("batch_empty_diff", true, boolean_batch(&malformed_box, &[], BoolOp::Difference, None, 4).unwrap()),
+            ("batch_owned_empty", true, boolean_batch_owned_certified(malformed_box.clone(), None, &[], BoolOp::Difference, None, 4).unwrap().0),
+            ("batch_all_skipped_diff", true, boolean_batch(&malformed_box, &disjoint_pair, BoolOp::Difference, None, 4).unwrap()),
             ("boxes_combine_diff", false, boolean_op(&malformed_box, &overlap_box, BoolOp::Difference, None, 4).unwrap()),
             ("boxes_combine_union", false, boolean_op(&malformed_box, &overlap_box, BoolOp::Union, None, 4).unwrap()),
         ] {
