@@ -25,6 +25,13 @@ use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 /// What to do about overlapping shells. Only `mirror`, `array` and `radial` take `union=`.
+/// Largest TrueType font `text3d(font=...)` reads from disk or assets (16 MiB).
+pub const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
+/// Largest SVG document `import_svg(...)` reads (8 MiB, the SVG importer's own limit).
+pub const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
+/// Largest PNG `mat(texture=...)` / `mat(emissive_texture=...)` reads (16 MiB).
+pub const MAX_TEXTURE_BYTES: usize = 16 * 1024 * 1024;
+
 const OVERLAP_HINT: &str = "Split the shells into separate parts or use union=true with mirror, array or radial.";
 
 #[derive(Debug, Error)]
@@ -742,6 +749,52 @@ impl Scene {
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.
     pub fn load_asset_mesh(&self, path_or_key: &str) -> Result<PolyMesh, String> {
         self.load_asset_mesh_with_opts(path_or_key, None)
+    }
+
+    /// Read the raw bytes of a non-mesh resource (font, SVG, texture) for `Sculta-Pipe`.
+    ///
+    /// An attached in-memory asset with the exact key wins (works under `--no-fs` and in
+    /// WASM). Otherwise the path goes through the same sandbox as `load()`: rejected when
+    /// `allow_fs_import` is off, and resolved through symlinks and `..` against
+    /// `fs_import_root` / [`Scene::fs_import_roots`] when any root is set. The file must be a
+    /// regular file of at most `max_bytes`; the read itself is capped too, so a file that grows
+    /// after the size check (or a device node) cannot exhaust memory.
+    pub fn read_resource_bytes(
+        &self,
+        path_or_key: &str,
+        max_bytes: usize,
+    ) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        use std::io::Read;
+        let too_big = || format!("'{path_or_key}' exceeds the {} byte limit", max_bytes);
+        if let Some(bytes) = self.assets.get(path_or_key) {
+            if bytes.len() > max_bytes {
+                return Err(too_big());
+            }
+            return Ok(std::borrow::Cow::Borrowed(bytes));
+        }
+        if path_or_key.is_empty() || path_or_key.contains('\0') {
+            return Err("resource path must be a non-empty string".into());
+        }
+        let path = self.resolve_import_path(path_or_key)?;
+        let file = std::fs::File::open(&path)
+            .map_err(|e| format!("cannot open '{path_or_key}': {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("cannot stat '{path_or_key}': {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("'{path_or_key}' is not a regular file"));
+        }
+        if meta.len() > max_bytes as u64 {
+            return Err(too_big());
+        }
+        let mut out = Vec::with_capacity(meta.len() as usize);
+        file.take(max_bytes as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("cannot read '{path_or_key}': {e}"))?;
+        if out.len() > max_bytes {
+            return Err(too_big());
+        }
+        Ok(std::borrow::Cow::Owned(out))
     }
 
     pub fn push_note(&mut self, note: impl Into<String>) {

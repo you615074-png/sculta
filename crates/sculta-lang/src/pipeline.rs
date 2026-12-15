@@ -803,6 +803,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "gear" => 5,
         "load_scene" | "load_solid" => 2,
         "load" | "import" => 2,
+        "import_svg" => 2,
         "pivot" | "group" => 2,
         "smooth" => 3,
         "flat" => 1,
@@ -811,6 +812,14 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "decal_anchor" | "anchor" => 6,
         _ => return None,
     })
+}
+
+/// `load("x.svg")` routes to the SVG importer (by extension, case-insensitive).
+fn is_svg_source(kw: &HashMap<String, Val>, pos: &[Val]) -> bool {
+    let path = kw.get("path").or_else(|| kw.get("file")).or_else(|| pos.first());
+    matches!(path, Some(Val::Str(p)) if std::path::Path::new(p)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg")))
 }
 
 /// Most positional arguments each pipeline op reads (not counting the piped mesh).
@@ -912,6 +921,7 @@ const CALL_NAMES: &[&str] = &[
     "import",
     "load_scene",
     "load_solid",
+    "import_svg",
     "bezier",
     "nurbs",
     "bspline",
@@ -1120,11 +1130,12 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate", "at", "center", "z0"],
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
-        "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
+        "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "style", "font", "curve_tol", "rot", "rotate", "at", "center", "z0"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load_scene" => &["path", "yup", "frames"],
         "load_solid" => &["path", "yup"],
-        "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
+        "load" | "import" => &["path", "file", "yup", "depth", "d", "scale", "width", "height", "rot", "rotate", "at", "center", "z0"],
+        "import_svg" => &["path", "file", "depth", "d", "scale", "width", "height", "rot", "rotate", "at", "center", "z0"],
         "pivot" => &["mode", "at"],
         "smooth" => &["angle", "weighted"],
         "flat" => &[],
@@ -1164,6 +1175,9 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "transmission",
             "ior",
             "double_sided",
+            "texture",
+            "base_color_texture",
+            "emissive_texture",
             "faces",
             "tag",
         ],
@@ -1771,6 +1785,98 @@ impl<'a> Parser<'a> {
                 "line {line}: mat(\"{name}\") with only a name creates a default material. To reuse the material on {owner}, repeat its arguments."
             ));
         }
+    }
+
+    /// `import_svg(...)` / `load("x.svg", ...)`: read through the scene's import sandbox,
+    /// extrude at Z = 0..depth, then fit/scale in XY and optionally center on the origin.
+    fn import_svg_mesh(
+        &self,
+        path_or_key: &str,
+        depth_pos: Option<&Val>,
+        kw: &HashMap<String, Val>,
+        op_id: u32,
+        ctx: &str,
+    ) -> Result<PolyMesh, String> {
+        let positive = |key: &str| -> Result<Option<f64>, String> {
+            kw.get(key)
+                .map(|v| {
+                    let n = v.as_num(ctx)?;
+                    if n.is_finite() && n > 0.0 {
+                        Ok(n)
+                    } else {
+                        Err(format!("{ctx}: {key} must be positive and finite"))
+                    }
+                })
+                .transpose()
+        };
+        let depth = match (kw.get("depth").or_else(|| kw.get("d")), depth_pos) {
+            (Some(v), _) | (None, Some(v)) => v.as_num(ctx)?,
+            (None, None) => 1.0,
+        };
+        let scale = positive("scale")?;
+        let width = positive("width")?;
+        let height = positive("height")?;
+        if scale.is_some() && (width.is_some() || height.is_some()) {
+            return Err(format!("{ctx}: pass scale= or width=/height=, not both"));
+        }
+        let center = kw
+            .get("center")
+            .filter(|v| matches!(v, Val::Bool(_)))
+            .map(|v| v.as_bool(ctx))
+            .transpose()?
+            .unwrap_or(true);
+        let bytes = self
+            .scene
+            .read_resource_bytes(path_or_key, sculta_core::scene::MAX_SVG_BYTES)
+            .map_err(|e| format!("{ctx}: {e}"))?;
+        let mut mesh = sculta_core::svg_import::import_svg_bytes(&bytes, depth, op_id)
+            .map_err(|e| format!("{ctx}: {e}"))?;
+        let bb = mesh.aabb();
+        let (w, h) = (bb.max.x - bb.min.x, bb.max.y - bb.min.y);
+        let (sx, sy) = match (width, height) {
+            (Some(tw), Some(th)) => (tw / w, th / h),
+            (Some(tw), None) => (tw / w, tw / w),
+            (None, Some(th)) => (th / h, th / h),
+            (None, None) => (scale.unwrap_or(1.0), scale.unwrap_or(1.0)),
+        };
+        if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+            return Err(format!("{ctx}: SVG outline has zero width or height"));
+        }
+        if sx != 1.0 || sy != 1.0 {
+            mesh.scale(Vec3::new(sx, sy, 1.0));
+        }
+        if center {
+            let bb = mesh.aabb();
+            mesh.translate(Vec3::new(
+                -(bb.min.x + bb.max.x) * 0.5,
+                -(bb.min.y + bb.max.y) * 0.5,
+                0.0,
+            ));
+        }
+        Ok(mesh)
+    }
+
+    /// Read a PNG for `mat(texture=)` / `mat(emissive_texture=)` through the import sandbox.
+    fn read_png_texture(&self, path_or_key: &str, ctx: &str) -> Result<sculta_core::Texture, String> {
+        const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+        let bytes = self
+            .scene
+            .read_resource_bytes(path_or_key, sculta_core::scene::MAX_TEXTURE_BYTES)
+            .map_err(|e| format!("{ctx}: texture: {e}"))?;
+        if !bytes.starts_with(PNG_MAGIC) {
+            return Err(format!("{ctx}: texture '{path_or_key}' is not a PNG image"));
+        }
+        let name = std::path::Path::new(path_or_key)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("texture")
+            .to_string();
+        Ok(sculta_core::Texture {
+            name,
+            mime: "image/png",
+            data: Arc::from(bytes.into_owned()),
+            sampler: [0; 4],
+        })
     }
 
     fn map_scene_err(&mut self, ctx: &str, err: sculta_core::SceneError) -> String {
@@ -3983,8 +4089,45 @@ impl<'a> Parser<'a> {
                     .as_str(&ctx)?;
                 let h = get_num_any(1, &["size", "h", "height"], Some(0.5))?;
                 let d = get_num_any(2, &["depth", "d", "t"], Some(0.1))?;
-                sculta_core::primitives::make_text_3d(txt, h, d, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))?
+                let style = kw.get("style").map(|v| v.as_str(&ctx)).transpose()?;
+                let font_path = kw.get("font").map(|v| v.as_str(&ctx)).transpose()?;
+                let mut curves = sculta_core::vector2d::CurveOptions::default();
+                if let Some(tol) = kw.get("curve_tol") {
+                    let tol = tol.as_num(&ctx)?;
+                    if !tol.is_finite() || tol <= 0.0 {
+                        return Err(format!("{ctx}: curve_tol must be positive and finite"));
+                    }
+                    curves.chord_tolerance = Some(tol);
+                }
+                let pixel = match style.map(str::to_ascii_lowercase).as_deref() {
+                    None | Some("vector") => false,
+                    Some("pixel") => true,
+                    Some(other) => {
+                        return Err(format!(
+                            "{ctx}: unknown style '{other}' (use \"vector\" or \"pixel\")"
+                        ))
+                    }
+                };
+                use sculta_core::font::{TextOptions, TextStyle, TrueTypeFont};
+                if let Some(font_path) = font_path {
+                    if pixel {
+                        return Err(format!("{ctx}: font= needs style=\"vector\""));
+                    }
+                    let bytes = self
+                        .scene
+                        .read_resource_bytes(font_path, sculta_core::scene::MAX_FONT_BYTES)
+                        .map_err(|e| format!("{ctx}: font: {e}"))?;
+                    let font = TrueTypeFont::from_bytes(&bytes)
+                        .map_err(|e| format!("{ctx}: font '{font_path}': {e}"))?;
+                    let opts = TextOptions { style: TextStyle::TrueType(&font), curves };
+                    sculta_core::primitives::make_text_3d_with_options(txt, h, d, opts, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                } else {
+                    let style = if pixel { TextStyle::Pixel } else { TextStyle::Vector };
+                    let opts = TextOptions { style, curves };
+                    sculta_core::primitives::make_text_3d_with_options(txt, h, d, opts, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                }
             }
             "gear" => {
                 let teeth = whole_count_named(
@@ -4033,6 +4176,27 @@ impl<'a> Parser<'a> {
                     return Ok(Val::Bool(true));
                 }
             }
+            "import_svg" => {
+                let path_or_key = kw
+                    .get("path")
+                    .or_else(|| kw.get("file"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing SVG path/asset string"))?
+                    .as_str(&ctx)?;
+                self.import_svg_mesh(path_or_key, pos.get(1), &kw, op_id, &ctx)?
+            }
+            "load" | "import" if is_svg_source(&kw, &pos) => {
+                let path_or_key = kw
+                    .get("path")
+                    .or_else(|| kw.get("file"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing SVG path/asset string"))?
+                    .as_str(&ctx)?;
+                if kw.contains_key("yup") {
+                    return Err(format!("{ctx}: yup= does not apply to SVG; use rot= instead"));
+                }
+                self.import_svg_mesh(path_or_key, pos.get(1), &kw, op_id, &ctx)?
+            }
             "load" | "import" => {
                 let path_or_key = kw
                     .get("path")
@@ -4040,6 +4204,12 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing path/asset string"))?
                     .as_str(&ctx)?;
+                if let Some(k) = ["depth", "d", "scale", "width", "height"]
+                    .into_iter()
+                    .find(|k| kw.contains_key(*k))
+                {
+                    return Err(format!("{ctx}: {k}= only applies to .svg sources"));
+                }
                 let yup = kw
                     .get("yup")
                     .or_else(|| pos.get(1))
@@ -4070,7 +4240,9 @@ impl<'a> Parser<'a> {
             mesh.rotate_deg(rv.x, rv.y, rv.z);
         }
         if name != "arc_tube" {
-            if let Some(at) = kw.get("at").or_else(|| kw.get("center")) {
+            // `center=true|false` is the SVG centering flag, not a placement point.
+            let center_point = kw.get("center").filter(|v| !matches!(v, Val::Bool(_)));
+            if let Some(at) = kw.get("at").or(center_point) {
                 let pts = at.as_vec3_list(&ctx)?;
                 if pts.len() > MAX_BATCH_POINTS {
                     let key = if kw.contains_key("at") { "at" } else { "center" };
@@ -4680,6 +4852,21 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("tag"))
                     .map(|v| v.as_str(&ctx))
                     .transpose()?;
+                let base_color_tex = match (kw.get("texture"), kw.get("base_color_texture")) {
+                    (Some(_), Some(_)) => {
+                        return Err(format!(
+                            "{ctx}: pass texture= or base_color_texture=, not both"
+                        ))
+                    }
+                    (Some(v), None) | (None, Some(v)) => {
+                        Some(self.read_png_texture(v.as_str(&ctx)?, &ctx)?)
+                    }
+                    (None, None) => None,
+                };
+                let emissive_tex = kw
+                    .get("emissive_texture")
+                    .map(|v| v.as_str(&ctx).and_then(|p| self.read_png_texture(p, &ctx)))
+                    .transpose()?;
                 let mat = sculta_core::Material {
                     name: mname,
                     color: rgba,
@@ -4690,7 +4877,8 @@ impl<'a> Parser<'a> {
                     transmission: transmission.clamp(0.0, 1.0),
                     ior: ior.clamp(1.0, 3.0),
                     double_sided,
-                    ..Default::default()
+                    base_color_tex,
+                    emissive_tex,
                 };
                 if (pos.len() == 1 || (pos.is_empty() && kw.contains_key("name")))
                     && kw
