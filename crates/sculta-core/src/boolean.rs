@@ -778,29 +778,64 @@ fn keep_decision(op: BoolOp, is_a: bool, loc: Loc) -> Option<bool> {
 /// index a [`ColorSrc`] instead of the tag table. Only faces with a color per corner get one, so
 /// parts without colors intern, split and clean up exactly as before.
 const COLOR_SRC_BIT: u32 = 1 << 31;
+const UNTOUCHED_UV_BIT: u32 = 1 << 30;
+const ATTR_SRC_MASK: u32 = !(COLOR_SRC_BIT | UNTOUCHED_UV_BIT);
 
-/// A source face with a color per corner, in working space. Every output face that comes from it
-/// takes the color at each of its corners from where that corner lies on it, after cleanup, so
-/// welds, T-junction splits and flips need not carry colors.
+/// Source face attributes in working space: per-corner colors (interpolated across splits) and
+/// original corner UVs (restored only onto strictly unmodified faces of operand A).
 struct ColorSrc {
     /// The face's entry in the tag table.
     tag_idx: u32,
-    /// The face's triangles and their corner colors.
+    /// The face's triangles and their corner colors (empty if the face has no vertex colors).
     tris: SmallVec<[([Vec3; 3], crate::spatial::CornerColors); 2]>,
+    /// Original corner positions (working space) and UVs for an untouched face of operand A.
+    uv_corners: SmallVec<[(Vec3, [f32; 2]); 4]>,
 }
 
 impl ColorSrc {
-    /// `tag_idx` for a face without per-corner colors; otherwise a new [`ColorSrc`] for face `fi`
-    /// and its index with [`COLOR_SRC_BIT`] set.
-    fn intern(mesh: &PolyMesh, fi: usize, nf_frame: &NormFrame, tag_idx: u32, srcs: &mut Vec<ColorSrc>) -> u32 {
-        if srcs.len() >= COLOR_SRC_BIT as usize {
+    /// `tag_idx` for a face without per-corner colors or preservable UVs; otherwise a new
+    /// [`ColorSrc`] for face `fi` and its encoded attribute handle.
+    fn intern(
+        mesh: &PolyMesh,
+        fi: usize,
+        nf_frame: &NormFrame,
+        tag_idx: u32,
+        preserve_uvs: bool,
+        srcs: &mut Vec<ColorSrc>,
+    ) -> u32 {
+        if srcs.len() >= UNTOUCHED_UV_BIT as usize {
             return tag_idx;
         }
-        let Some(src) = Self::from_face(mesh, fi, nf_frame, tag_idx) else {
+        let f = &mesh.faces[fi];
+        let has_colors = !f.colors.is_empty() && f.colors.len() == f.verts.len();
+        let has_uvs = preserve_uvs && !f.uvs.is_empty() && f.uvs.len() == f.verts.len();
+        if !has_colors && !has_uvs {
             return tag_idx;
+        }
+        let tris = if has_colors {
+            mesh.triangulate_face_corners(fi)
+                .into_iter()
+                .map(|t| (t.map(|ci| nf_frame.to_norm(mesh.verts[f.verts[ci]])), t.map(|ci| f.colors[ci])))
+                .collect()
+        } else {
+            SmallVec::new()
         };
-        srcs.push(src);
-        COLOR_SRC_BIT | (srcs.len() - 1) as u32
+        let uv_corners = if has_uvs {
+            f.verts
+                .iter()
+                .zip(&f.uvs)
+                .map(|(&vi, &uv)| (nf_frame.to_norm(mesh.verts[vi]), uv))
+                .collect()
+        } else {
+            SmallVec::new()
+        };
+        srcs.push(Self {
+            tag_idx,
+            tris,
+            uv_corners,
+        });
+        let uv_flag = if has_uvs { UNTOUCHED_UV_BIT } else { 0 };
+        COLOR_SRC_BIT | uv_flag | (srcs.len() - 1) as u32
     }
 
     fn from_face(mesh: &PolyMesh, fi: usize, nf_frame: &NormFrame, tag_idx: u32) -> Option<Self> {
@@ -813,12 +848,40 @@ impl ColorSrc {
             .into_iter()
             .map(|t| (t.map(|ci| nf_frame.to_norm(mesh.verts[f.verts[ci]])), t.map(|ci| f.colors[ci])))
             .collect();
-        Some(Self { tag_idx, tris })
+        Some(Self {
+            tag_idx,
+            tris,
+            uv_corners: SmallVec::new(),
+        })
     }
 
     /// The color at `p`: interpolated at the point of the face nearest to `p`.
     fn color_at(&self, p: Vec3) -> [f32; 4] {
         crate::spatial::nearest_corner_color(p, self.tris.iter().map(|(v, c)| (v, c))).unwrap_or([1.0; 4])
+    }
+
+    /// Recover original corner UVs only when every vertex of `face_verts` matches an original
+    /// corner of this source face (i.e. the face was neither split nor retriangulated with new vertices).
+    fn uvs_if_unmodified(&self, face_verts: &[usize], mesh_verts: &[Vec3]) -> Option<Vec<[f32; 2]>> {
+        if self.uv_corners.is_empty() {
+            return None;
+        }
+        let mut uvs = Vec::with_capacity(face_verts.len());
+        for &vi in face_verts {
+            let p = mesh_verts[vi];
+            let mut best_d2 = 1e-10;
+            let mut best_uv = None;
+            for &(cp, uv) in &self.uv_corners {
+                let d2 = (p - cp).len_sq();
+                if d2 <= best_d2 {
+                    best_d2 = d2;
+                    best_uv = Some(uv);
+                }
+            }
+            uvs.push(best_uv?);
+        }
+        debug_assert_eq!(uvs.len(), face_verts.len());
+        Some(uvs)
     }
 }
 
@@ -975,6 +1038,15 @@ fn intern_tags(
     id
 }
 
+#[inline]
+fn sanitize_face_uvs(mesh: &mut PolyMesh) {
+    for f in &mut mesh.faces {
+        if !f.uvs.is_empty() && f.uvs.len() != f.verts.len() {
+            f.uvs.clear();
+        }
+    }
+}
+
 fn remap_face_refs(f: &Face, mat_remap: &[u16], surf_offset: u32) -> (u16, Option<SurfaceRef>) {
     let mat_id = if mat_remap.is_empty() {
         f.mat_id
@@ -996,6 +1068,7 @@ fn extract_tris(
     mat_remap: &[u16],
     surf_offset: u32,
     override_op_id: Option<u32>,
+    preserve_uvs: bool,
     tag_table: &mut Vec<(SmallVec<[Tag; 2]>, u32)>,
     color_srcs: &mut Vec<ColorSrc>,
 ) -> (Vec<Tri>, Vec<TriMeta>) {
@@ -1005,7 +1078,7 @@ fn extract_tris(
     for (fi, f) in mesh.faces.iter().enumerate() {
         let face_op_id = override_op_id.unwrap_or(f.op_id);
         let tid = intern_tags(&f.tags, extra_tag, face_op_id, tag_table);
-        let tid = ColorSrc::intern(mesh, fi, nf_frame, tid, color_srcs);
+        let tid = ColorSrc::intern(mesh, fi, nf_frame, tid, preserve_uvs, color_srcs);
         let (mat_id, surface) = remap_face_refs(f, mat_remap, surf_offset);
         let tm = TriMeta {
             tag_idx: tid,
@@ -1352,6 +1425,19 @@ fn push_out_tri(m: &TriMeta, v: [Vec3; 3], flip: bool, out: &mut Vec<OutTri>) {
     });
 }
 
+#[inline]
+fn push_out_tri_split(m: &TriMeta, v: [Vec3; 3], flip: bool, out: &mut Vec<OutTri>) {
+    let v = if flip { [v[0], v[2], v[1]] } else { v };
+    let surface = if flip { m.surface.map(SurfaceRef::flipped) } else { m.surface };
+    out.push(OutTri {
+        v,
+        tag_idx: m.tag_idx & !UNTOUCHED_UV_BIT,
+        lineage: m.lineage,
+        mat_id: m.mat_id,
+        surface,
+    });
+}
+
 /// Emit `t` whole (no cut), split at its `steiner` edge points when there are any.
 fn emit_whole_tri(
     t: &Tri,
@@ -1363,7 +1449,7 @@ fn emit_whole_tri(
 ) {
     if !steiner.is_empty() && arrangement_cdt(t, &[], steiner, cdt_scratch) {
         for tri in &cdt_scratch.cdt.t {
-            push_out_tri(m, tri.map(|i| cdt_scratch.pts3[i as usize]), flip, out);
+            push_out_tri_split(m, tri.map(|i| cdt_scratch.pts3[i as usize]), flip, out);
         }
         return;
     }
@@ -1442,7 +1528,7 @@ fn split_tri_arrangement(
     for ti in 0..nt {
         if let Some(flip) = cdt_scratch.keep[cdt_scratch.label[ti] as usize] {
             let tri = cdt_scratch.cdt.t[ti];
-            push_out_tri(tm, tri.map(|i| cdt_scratch.pts3[i as usize]), flip, out_tris);
+            push_out_tri_split(tm, tri.map(|i| cdt_scratch.pts3[i as usize]), flip, out_tris);
         }
     }
     true
@@ -1532,7 +1618,7 @@ fn process_csg_side(
                     poly,
                     t.normal,
                     flip,
-                    tm.tag_idx,
+                    tm.tag_idx & !UNTOUCHED_UV_BIT,
                     tm.lineage,
                     tm.mat_id,
                     tm.surface,
@@ -1638,7 +1724,7 @@ impl<'a> PreparedCsgA<'a> {
         let mut color_srcs: Vec<ColorSrc> = Vec::new();
         let (tris_a, meta_a, n_src_a, frozen) = match local {
             None => {
-                let (t, m) = extract_tris(a, nf_frame, None, &[], 0, None, &mut tag_table, &mut color_srcs);
+                let (t, m) = extract_tris(a, nf_frame, None, &[], 0, None, true, &mut tag_table, &mut color_srcs);
                 let n = t.len();
                 (t, m, n, Frozen { keys: Vec::new(), edges: Vec::new() })
             }
@@ -1746,6 +1832,7 @@ impl<'a> PreparedCsgA<'a> {
             b_mat_remap,
             b_surf_offset,
             Some(op_id),
+            false,
             &mut self.tag_table,
             &mut self.color_srcs,
         );
@@ -1757,6 +1844,7 @@ impl<'a> PreparedCsgA<'a> {
             let m = match op {
                 BoolOp::Union | BoolOp::Difference => {
                     let mut out = self.a.clone();
+                    sanitize_face_uvs(&mut out);
                     if self.nf_frame.active {
                         for v in &mut out.verts {
                             *v = self.nf_frame.to_norm(*v);
@@ -2380,9 +2468,11 @@ impl LocalPatch {
         out.faces.reserve_exact(self.keep.len() + prep.patch_faces.len());
         for &fi in &self.keep {
             let mut f = a.faces[fi].clone();
-            // Same attributes a global boolean gives every surviving face of A: its colors, and no UVs.
             f.op_id = op_id;
-            f.uvs.clear();
+            // Preserve valid UVs on untouched faces; drop malformed UVs to uphold f.uvs.len() == f.verts.len().
+            if !f.uvs.is_empty() && f.uvs.len() != f.verts.len() {
+                f.uvs.clear();
+            }
             out.faces.push(f);
         }
         out.faces.extend(prep.patch_faces);
@@ -2417,7 +2507,8 @@ impl LocalPatch {
         for (fi, mut f) in a.faces.drain(..).enumerate() {
             if ki < kept_len && self.keep[ki] == fi {
                 kept_op_ids.push(f.op_id);
-                if !f.uvs.is_empty() {
+                // Preserve valid UVs on untouched faces; only strip/save malformed UVs.
+                if !f.uvs.is_empty() && f.uvs.len() != f.verts.len() {
                     saved_attrs.push((ki, std::mem::take(&mut f.uvs)));
                 }
                 f.op_id = op_id;
@@ -2543,7 +2634,7 @@ fn extract_tris_of(
     for &fi in faces {
         let f = &mesh.faces[fi];
         let tid = intern_tags(&f.tags, None, f.op_id, tag_table);
-        let tid = ColorSrc::intern(mesh, fi, nf_frame, tid, color_srcs);
+        let tid = ColorSrc::intern(mesh, fi, nf_frame, tid, true, color_srcs);
         let tm = TriMeta {
             tag_idx: tid,
             mat_id: f.mat_id,
@@ -2873,13 +2964,13 @@ fn split_touching_solids(mesh: &mut PolyMesh) -> bool {
     // New vertex per extra fan, keyed by the fan's DSU root (lookup only, so order-independent).
     let mut extra: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     let mut split_any = false;
-    for fi in 0..mesh.faces.len() {
-        for k in 0..mesh.faces[fi].verts.len() {
-            let v = mesh.faces[fi].verts[k];
+    for (face, &face_base) in mesh.faces.iter_mut().zip(&base) {
+        for (k, v_slot) in face.verts.iter_mut().enumerate() {
+            let v = *v_slot;
             if v >= nv || blocked[v] {
                 continue;
             }
-            let r = crate::invariants::dsu_find(&mut parent, base[fi] + k as u32);
+            let r = crate::invariants::dsu_find(&mut parent, face_base + k as u32);
             if first_root[v] == NONE {
                 first_root[v] = r;
             } else if first_root[v] != r {
@@ -2887,7 +2978,7 @@ fn split_touching_solids(mesh: &mut PolyMesh) -> bool {
                     mesh.verts.push(mesh.verts[v]);
                     mesh.verts.len() - 1
                 });
-                mesh.faces[fi].verts[k] = nvi;
+                *v_slot = nvi;
                 split_any = true;
             }
         }
@@ -3000,10 +3091,18 @@ fn assemble_clean_mesh(
         }
     }
     for f in &mut m.faces {
-        let mut tid = f.op_id as usize;
-        if f.op_id & COLOR_SRC_BIT != 0 {
-            if let Some(src) = color_srcs.get((f.op_id & !COLOR_SRC_BIT) as usize) {
-                f.colors = f.verts.iter().map(|&vi| src.color_at(m.verts[vi])).collect();
+        let raw_id = f.op_id;
+        let mut tid = raw_id as usize;
+        if raw_id & COLOR_SRC_BIT != 0 {
+            if let Some(src) = color_srcs.get((raw_id & ATTR_SRC_MASK) as usize) {
+                if !src.tris.is_empty() {
+                    f.colors = f.verts.iter().map(|&vi| src.color_at(m.verts[vi])).collect();
+                }
+                if raw_id & UNTOUCHED_UV_BIT != 0 {
+                    if let Some(uvs) = src.uvs_if_unmodified(&f.verts, &m.verts) {
+                        f.uvs = uvs;
+                    }
+                }
                 tid = src.tag_idx as usize;
             }
         }
@@ -3099,7 +3198,11 @@ fn seal_micro_tri_holes(mesh: &mut PolyMesh, fz: &Frozen) -> bool {
                 f2 as usize
             };
             let src = &mesh.faces[src_fi];
-            let mut nf_face = Face::new(SmallVec::from_slice(&[a, c, b]), src.lineage, src.op_id);
+            let mut nf_face = Face::new(
+                SmallVec::from_slice(&[a, c, b]),
+                src.lineage,
+                src.op_id & !UNTOUCHED_UV_BIT,
+            );
             nf_face.mat_id = src.mat_id;
             nf_face.surface = src.surface;
             mesh.faces.push(nf_face);
@@ -5443,27 +5546,25 @@ fn boolean_op_unchecked_core(
     };
     let bb_b = b.aabb();
     if !a_valid || !bb_b.is_valid() {
-        return Ok((
-            match op {
-                BoolOp::Union => {
-                    if a_valid {
-                        match a_op {
-                            OperandA::Borrowed(a) => a.clone(),
-                            OperandA::Owned(a) => a.clone(),
-                        }
-                    } else {
-                        b.clone()
+        let mut out = match op {
+            BoolOp::Union => {
+                if a_valid {
+                    match a_op {
+                        OperandA::Borrowed(a) => a.clone(),
+                        OperandA::Owned(a) => a.clone(),
                     }
+                } else {
+                    b.clone()
                 }
-                BoolOp::Difference => match a_op {
-                    OperandA::Borrowed(a) => a.clone(),
-                    OperandA::Owned(a) => a.clone(),
-                },
-                BoolOp::Intersect => PolyMesh::new(),
+            }
+            BoolOp::Difference => match a_op {
+                OperandA::Borrowed(a) => a.clone(),
+                OperandA::Owned(a) => a.clone(),
             },
-            Provenance::default(),
-            None,
-        ));
+            BoolOp::Intersect => PolyMesh::new(),
+        };
+        sanitize_face_uvs(&mut out);
+        return Ok((out, Provenance::default(), None));
     }
 
     let cmin = bb_a.min.min(bb_b.min);
@@ -5477,26 +5578,25 @@ fn boolean_op_unchecked_core(
     if !bb_a.overlaps(&bb_b, rel_eps)
         || (op != BoolOp::Union && !bounds_share_volume(&bb_a, &bb_b))
     {
-        return Ok((
-            match op {
-                BoolOp::Union => {
-                    let mut out = a_op.as_ref().clone();
-                    let start_f = out.faces.len();
-                    out.append_mesh(b);
-                    for f in &mut out.faces[start_f..] {
-                        f.op_id = op_id;
-                    }
-                    out
+        let mut out = match op {
+            BoolOp::Union => {
+                let mut out = a_op.as_ref().clone();
+                let start_f = out.faces.len();
+                out.append_mesh(b);
+                for f in &mut out.faces[start_f..] {
+                    f.op_id = op_id;
                 }
-                BoolOp::Difference => a_op.as_ref().clone(),
-                BoolOp::Intersect => PolyMesh::new(),
-            },
-            Provenance::default(),
-            None,
-        ));
+                out
+            }
+            BoolOp::Difference => a_op.as_ref().clone(),
+            BoolOp::Intersect => PolyMesh::new(),
+        };
+        sanitize_face_uvs(&mut out);
+        return Ok((out, Provenance::default(), None));
     }
 
-    if let Some(result) = boxes::combine(a_op.as_ref(), b, [bb_a, bb_b], op, b_name, op_id) {
+    if let Some(mut result) = boxes::combine(a_op.as_ref(), b, [bb_a, bb_b], op, b_name, op_id) {
+        sanitize_face_uvs(&mut result);
         return Ok((result, Provenance::default(), None));
     }
 
@@ -6139,7 +6239,9 @@ pub fn boolean_batch_certified(
 ) -> Result<(PolyMesh, (bool, bool)), String> {
     if tools.is_empty() {
         let certs = known_a_certs.unwrap_or_else(|| a.certificates());
-        return Ok((a.clone(), certs));
+        let mut out = a.clone();
+        sanitize_face_uvs(&mut out);
+        return Ok((out, certs));
     }
     if tools.len() == 1 {
         return boolean_op_certified(a, known_a_certs, &tools[0], op, b_name, op_id);
@@ -6172,6 +6274,7 @@ fn boolean_batch_owned_certified_inner(
 ) -> Result<(PolyMesh, (bool, bool)), String> {
     let mut acc_certs = known_a_certs.unwrap_or_else(|| acc.certificates());
     if tools.is_empty() {
+        sanitize_face_uvs(&mut acc);
         return Ok((acc, acc_certs));
     }
     if tools.len() == 1 {
@@ -6242,6 +6345,7 @@ fn boolean_batch_owned_certified_inner(
         }
         (acc, acc_certs) = apply_disjoint_group_owned(acc, acc_certs, &group, op, b_name, op_id)?;
     }
+    sanitize_face_uvs(&mut acc);
     Ok((acc, acc_certs))
 }
 
@@ -7797,5 +7901,272 @@ mod tests {
         ).unwrap();
         let diag = diagnose_bad_edges(&flipped).unwrap();
         assert!(diag.contains("face winding") && !diag.contains("cutter") && !diag.contains("solidify"), "{diag}");
+    }
+
+    #[test]
+    fn boolean_side_hole_preserves_untouched_face_uvs_global_and_local() {
+        let mut cyl = crate::primitives::make_cylinder(0.45, 1.4, 24, 2);
+        // Align cylinder along X and place it to drill a blind hole into the +X side (x = +2).
+        cyl.rotate_deg(0.0, 90.0, 0.0);
+        cyl.translate(Vec3::new(2.0, 0.0, 0.0));
+
+        // 1. Standard 6-face cube (< LOCAL_MIN_A_FACES -> global boolean path).
+        let mut cube6 = crate::primitives::make_box(4.0, 4.0, 4.0, 1);
+        crate::uv::unwrap_lscm(&mut cube6, 66.0, 0.02).expect("unwrap 6-face cube");
+        let front_idx = cube6
+            .faces
+            .iter()
+            .position(|f| f.tags.iter().any(|t| t == "front"))
+            .expect("front face");
+        let expected_front_uvs = cube6.faces[front_idx].uvs.clone();
+        assert_eq!(expected_front_uvs.len(), cube6.faces[front_idx].verts.len());
+
+        let cut6 = boolean_op(&cube6, &cyl, BoolOp::Difference, Some("hole"), 3).expect("cut 6-face cube");
+        let inv6 = crate::invariants::MeshInvariants::compute(&cut6);
+        assert!(
+            inv6.watertight && inv6.non_manifold_edges == 0 && inv6.non_manifold_verts == 0 && inv6.boundary_edges == 0,
+            "6-face cut must remain watertight manifold: {inv6:?}"
+        );
+        for f in &cut6.faces {
+            assert!(
+                f.uvs.is_empty() || f.uvs.len() == f.verts.len(),
+                "UV length invariant violated: {} vs {}",
+                f.uvs.len(),
+                f.verts.len()
+            );
+        }
+        let front_faces6: Vec<_> = cut6
+            .faces
+            .iter()
+            .filter(|f| f.tags.iter().any(|t| t == "front"))
+            .collect();
+        assert!(!front_faces6.is_empty());
+        for f in &front_faces6 {
+            assert_eq!(f.uvs.len(), f.verts.len(), "untouched front face must keep UVs");
+            for uv in &f.uvs {
+                assert!(
+                    expected_front_uvs.iter().any(|e| (e[0] - uv[0]).abs() < 1e-6 && (e[1] - uv[1]).abs() < 1e-6),
+                    "unexpected front UV {uv:?} not in {expected_front_uvs:?}"
+                );
+            }
+        }
+        // Newly created bore wall faces must have empty UVs.
+        let hole_faces6: Vec<_> = cut6
+            .faces
+            .iter()
+            .filter(|f| f.tags.iter().any(|t| t == "bool:hole"))
+            .collect();
+        assert!(!hole_faces6.is_empty());
+        assert!(hole_faces6.iter().all(|f| f.uvs.is_empty()));
+
+        // 2. Subdivided cube (>= LOCAL_MIN_A_FACES -> LocalPatch borrowed & owned splice paths).
+        let sub = crate::deform::subdivide_for_deform(&crate::primitives::make_box(4.0, 4.0, 4.0, 1), 'x', 4, 1);
+        let sub = crate::deform::subdivide_for_deform(&sub, 'y', 4, 1);
+        let mut sub_cube = crate::deform::subdivide_for_deform(&sub, 'z', 4, 1);
+        assert!(sub_cube.faces.len() >= LOCAL_MIN_A_FACES);
+        crate::uv::unwrap_lscm(&mut sub_cube, 66.0, 0.02).expect("unwrap subdivided cube");
+        // Tag an untouched face on the -X side (x = -2) and also verify malformed UVs get cleaned.
+        let mut neg_x_expected: Vec<Vec<[f32; 2]>> = Vec::new();
+        for f in &sub_cube.faces {
+            let all_neg_x = f.verts.iter().all(|&vi| (sub_cube.verts[vi].x + 2.0).abs() < 1e-6);
+            if all_neg_x {
+                neg_x_expected.push(f.uvs.clone());
+            }
+        }
+        assert!(!neg_x_expected.is_empty());
+
+        // Borrowed local splice path
+        let (cut_borrowed, prov, _) =
+            boolean_op_unchecked_core(OperandA::Borrowed(&sub_cube), &cyl, BoolOp::Difference, Some("hole"), 3, true)
+                .expect("borrowed local cut");
+        assert!(prov.kept_prefix > 0, "expected local splice path");
+
+        // Owned local splice path (with one intentionally malformed UV on an untouched face)
+        let mut sub_owned = sub_cube.clone();
+        let bad_fi = sub_owned
+            .faces
+            .iter()
+            .position(|f| f.verts.iter().all(|&vi| (sub_owned.verts[vi].z + 2.0).abs() < 1e-6))
+            .expect("bottom face");
+        sub_owned.faces[bad_fi].uvs.truncate(1);
+        let (cut_owned, _) =
+            boolean_op_owned_certified(sub_owned, None, &cyl, BoolOp::Difference, Some("hole"), 3)
+                .expect("owned local cut");
+
+        for (label, res) in [("borrowed", &cut_borrowed), ("owned", &cut_owned)] {
+            let inv = crate::invariants::MeshInvariants::compute(res);
+            assert!(
+                inv.watertight && inv.non_manifold_edges == 0 && inv.non_manifold_verts == 0 && inv.boundary_edges == 0,
+                "{label}: expected WT=ok NM=0 B=0, got {inv:?}"
+            );
+            for f in &res.faces {
+                assert!(
+                    f.uvs.is_empty() || f.uvs.len() == f.verts.len(),
+                    "{label}: UV invariant violated ({} vs {})",
+                    f.uvs.len(),
+                    f.verts.len()
+                );
+            }
+            let neg_x_got: Vec<Vec<[f32; 2]>> = res
+                .faces
+                .iter()
+                .filter(|f| f.verts.iter().all(|&vi| (res.verts[vi].x + 2.0).abs() < 1e-6))
+                .map(|f| f.uvs.clone())
+                .collect();
+            assert_eq!(neg_x_got, neg_x_expected, "{label}: untouched -X face UVs must be preserved verbatim");
+            let hole_faces: Vec<_> = res
+                .faces
+                .iter()
+                .filter(|f| f.tags.iter().any(|t| t == "bool:hole"))
+                .collect();
+            assert!(!hole_faces.is_empty());
+            assert!(hole_faces.iter().all(|f| f.uvs.is_empty()), "{label}: new bore faces must have empty UVs");
+        }
+    }
+
+    #[test]
+    fn local_patch_recovers_all_geometrically_unchanged_triangle_uvs_and_fast_paths_sanitize() {
+        // 768-face triangulated cube (6 * 8 * 8 * 2 = 768 tris) exercises LocalPatch's 1-ring buffer.
+        let sub = crate::deform::subdivide_for_deform(&crate::primitives::make_box(4.0, 4.0, 4.0, 1), 'x', 4, 1);
+        let sub = crate::deform::subdivide_for_deform(&sub, 'y', 4, 1);
+        let sub = crate::deform::subdivide_for_deform(&sub, 'z', 4, 1);
+        let mut cube768 = sub.triangulated();
+        assert_eq!(cube768.faces.len(), 768);
+        crate::uv::unwrap_lscm(&mut cube768, 66.0, 0.02).expect("unwrap 768-tri cube");
+
+        // Record every original triangle's sorted quantized position key -> (pos, uv) map.
+        let qpos = |p: Vec3| -> [i64; 3] {
+            [
+                (p.x * 1e5).round() as i64,
+                (p.y * 1e5).round() as i64,
+                (p.z * 1e5).round() as i64,
+            ]
+        };
+        let tri_key = |m: &PolyMesh, f: &Face| -> Option<[[i64; 3]; 3]> {
+            if f.verts.len() != 3 {
+                return None;
+            }
+            let mut ks = [
+                qpos(m.verts[f.verts[0]]),
+                qpos(m.verts[f.verts[1]]),
+                qpos(m.verts[f.verts[2]]),
+            ];
+            ks.sort_unstable();
+            Some(ks)
+        };
+        let mut orig_tris = std::collections::HashMap::with_capacity(cube768.faces.len());
+        for f in &cube768.faces {
+            let k = tri_key(&cube768, f).expect("tri");
+            let corners = [
+                (qpos(cube768.verts[f.verts[0]]), f.uvs[0]),
+                (qpos(cube768.verts[f.verts[1]]), f.uvs[1]),
+                (qpos(cube768.verts[f.verts[2]]), f.uvs[2]),
+            ];
+            orig_tris.insert(k, corners);
+        }
+
+        let mut cyl = crate::primitives::make_cylinder(0.45, 1.4, 24, 2);
+        cyl.rotate_deg(0.0, 90.0, 0.0);
+        cyl.translate(Vec3::new(2.0, 0.0, 0.0));
+
+        let (cut_borrowed, prov, _) =
+            boolean_op_unchecked_core(OperandA::Borrowed(&cube768), &cyl, BoolOp::Difference, Some("hole"), 3, true)
+                .expect("borrowed 768-tri cut");
+        assert!(prov.kept_prefix > 0, "local splice must run on 768-tri cube");
+        let (cut_owned, _) =
+            boolean_op_owned_certified(cube768.clone(), None, &cyl, BoolOp::Difference, Some("hole"), 3)
+                .expect("owned 768-tri cut");
+
+        for (label, res) in [("borrowed", &cut_borrowed), ("owned", &cut_owned)] {
+            let inv = crate::invariants::MeshInvariants::compute(res);
+            assert!(
+                inv.watertight && inv.non_manifold_edges == 0 && inv.non_manifold_verts == 0 && inv.boundary_edges == 0,
+                "{label}: {inv:?}"
+            );
+            let mut preserved_count = 0usize;
+            for f in &res.faces {
+                assert!(f.uvs.is_empty() || f.uvs.len() == f.verts.len(), "{label}: UV len mismatch");
+                if let Some(k) = tri_key(res, f) {
+                    if let Some(expected_corners) = orig_tris.get(&k) {
+                        // Every geometrically unchanged original triangle (including LocalPatch 1-ring buffer)
+                        // must retain its exact per-corner UVs.
+                        assert_eq!(
+                            f.uvs.len(),
+                            3,
+                            "{label}: geometrically unchanged triangle lost UVs"
+                        );
+                        for (&vi, &uv) in f.verts.iter().zip(&f.uvs) {
+                            let qp = qpos(res.verts[vi]);
+                            let exp = expected_corners
+                                .iter()
+                                .find(|&&(cp, _)| cp == qp)
+                                .expect("corner match")
+                                .1;
+                            assert!(
+                                (uv[0] - exp[0]).abs() < 1e-6 && (uv[1] - exp[1]).abs() < 1e-6,
+                                "{label}: corner UV {uv:?} != {exp:?}"
+                            );
+                        }
+                        preserved_count += 1;
+                    }
+                }
+            }
+            assert!(preserved_count > 700, "{label}: expected >700 preserved tris, got {preserved_count}");
+        }
+
+        // Fast paths (empty tool, disjoint operands, box-vs-box combine) must sanitize malformed UVs.
+        let mut malformed_box = crate::primitives::make_box(2.0, 2.0, 2.0, 1);
+        for f in &mut malformed_box.faces {
+            f.uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        }
+        // Corrupt an uncut face (-X, x = -1) so even boxes::combine's uncut keep_face path must sanitize it.
+        let neg_x_fi = malformed_box
+            .faces
+            .iter()
+            .position(|f| f.verts.iter().all(|&vi| (malformed_box.verts[vi].x + 1.0).abs() < 1e-6))
+            .expect("-X face");
+        malformed_box.faces[neg_x_fi].uvs = vec![[0.1, 0.2]]; // malformed: len 1 != verts.len() 4
+
+        let empty = PolyMesh::new();
+        let mut disjoint_box = crate::primitives::make_box(1.0, 1.0, 1.0, 2);
+        disjoint_box.translate(Vec3::new(10.0, 0.0, 0.0));
+        disjoint_box.faces[0].uvs = vec![[0.5, 0.5], [0.6, 0.6]]; // malformed
+        let mut overlap_box = crate::primitives::make_box(1.0, 1.0, 1.0, 3);
+        overlap_box.translate(Vec3::new(0.8, 0.0, 0.0));
+
+        let mut disjoint_box2 = crate::primitives::make_box(1.0, 1.0, 1.0, 2);
+        disjoint_box2.translate(Vec3::new(-10.0, 0.0, 0.0));
+        let disjoint_pair = [disjoint_box.clone(), disjoint_box2];
+
+        for (label, expect_surviving_uv, res) in [
+            ("empty_diff", true, boolean_op(&malformed_box, &empty, BoolOp::Difference, None, 4).unwrap()),
+            ("empty_union", true, boolean_op(&malformed_box, &empty, BoolOp::Union, None, 4).unwrap()),
+            ("disjoint_diff", true, boolean_op(&malformed_box, &disjoint_box, BoolOp::Difference, None, 4).unwrap()),
+            ("disjoint_union", true, boolean_op(&malformed_box, &disjoint_box, BoolOp::Union, None, 4).unwrap()),
+            ("batch_empty_diff", true, boolean_batch(&malformed_box, &[], BoolOp::Difference, None, 4).unwrap()),
+            ("batch_owned_empty", true, boolean_batch_owned_certified(malformed_box.clone(), None, &[], BoolOp::Difference, None, 4).unwrap().0),
+            ("batch_all_skipped_diff", true, boolean_batch(&malformed_box, &disjoint_pair, BoolOp::Difference, None, 4).unwrap()),
+            ("boxes_combine_diff", false, boolean_op(&malformed_box, &overlap_box, BoolOp::Difference, None, 4).unwrap()),
+            ("boxes_combine_union", false, boolean_op(&malformed_box, &overlap_box, BoolOp::Union, None, 4).unwrap()),
+        ] {
+            for f in &res.faces {
+                assert!(
+                    f.uvs.is_empty() || f.uvs.len() == f.verts.len(),
+                    "{label}: fast path leaked malformed UVs ({} vs {})",
+                    f.uvs.len(),
+                    f.verts.len()
+                );
+            }
+            if expect_surviving_uv {
+                assert!(
+                    res.faces.iter().any(|f| !f.uvs.is_empty()),
+                    "{label}: valid UVs on untouched faces should still survive"
+                );
+            }
+        }
+        // On boxes::combine with a valid uncut -X face, its valid UVs survive intact.
+        malformed_box.faces[neg_x_fi].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let clean_box_cut = boolean_op(&malformed_box, &overlap_box, BoolOp::Difference, None, 4).unwrap();
+        assert!(clean_box_cut.faces.iter().any(|f| f.uvs.len() == 4));
     }
 }
