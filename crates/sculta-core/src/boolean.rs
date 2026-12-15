@@ -1038,6 +1038,15 @@ fn intern_tags(
     id
 }
 
+#[inline]
+fn sanitize_face_uvs(mesh: &mut PolyMesh) {
+    for f in &mut mesh.faces {
+        if !f.uvs.is_empty() && f.uvs.len() != f.verts.len() {
+            f.uvs.clear();
+        }
+    }
+}
+
 fn remap_face_refs(f: &Face, mat_remap: &[u16], surf_offset: u32) -> (u16, Option<SurfaceRef>) {
     let mat_id = if mat_remap.is_empty() {
         f.mat_id
@@ -1835,6 +1844,7 @@ impl<'a> PreparedCsgA<'a> {
             let m = match op {
                 BoolOp::Union | BoolOp::Difference => {
                     let mut out = self.a.clone();
+                    sanitize_face_uvs(&mut out);
                     if self.nf_frame.active {
                         for v in &mut out.verts {
                             *v = self.nf_frame.to_norm(*v);
@@ -2624,7 +2634,7 @@ fn extract_tris_of(
     for &fi in faces {
         let f = &mesh.faces[fi];
         let tid = intern_tags(&f.tags, None, f.op_id, tag_table);
-        let tid = ColorSrc::intern(mesh, fi, nf_frame, tid, false, color_srcs);
+        let tid = ColorSrc::intern(mesh, fi, nf_frame, tid, true, color_srcs);
         let tm = TriMeta {
             tag_idx: tid,
             mat_id: f.mat_id,
@@ -5536,27 +5546,25 @@ fn boolean_op_unchecked_core(
     };
     let bb_b = b.aabb();
     if !a_valid || !bb_b.is_valid() {
-        return Ok((
-            match op {
-                BoolOp::Union => {
-                    if a_valid {
-                        match a_op {
-                            OperandA::Borrowed(a) => a.clone(),
-                            OperandA::Owned(a) => a.clone(),
-                        }
-                    } else {
-                        b.clone()
+        let mut out = match op {
+            BoolOp::Union => {
+                if a_valid {
+                    match a_op {
+                        OperandA::Borrowed(a) => a.clone(),
+                        OperandA::Owned(a) => a.clone(),
                     }
+                } else {
+                    b.clone()
                 }
-                BoolOp::Difference => match a_op {
-                    OperandA::Borrowed(a) => a.clone(),
-                    OperandA::Owned(a) => a.clone(),
-                },
-                BoolOp::Intersect => PolyMesh::new(),
+            }
+            BoolOp::Difference => match a_op {
+                OperandA::Borrowed(a) => a.clone(),
+                OperandA::Owned(a) => a.clone(),
             },
-            Provenance::default(),
-            None,
-        ));
+            BoolOp::Intersect => PolyMesh::new(),
+        };
+        sanitize_face_uvs(&mut out);
+        return Ok((out, Provenance::default(), None));
     }
 
     let cmin = bb_a.min.min(bb_b.min);
@@ -5570,26 +5578,25 @@ fn boolean_op_unchecked_core(
     if !bb_a.overlaps(&bb_b, rel_eps)
         || (op != BoolOp::Union && !bounds_share_volume(&bb_a, &bb_b))
     {
-        return Ok((
-            match op {
-                BoolOp::Union => {
-                    let mut out = a_op.as_ref().clone();
-                    let start_f = out.faces.len();
-                    out.append_mesh(b);
-                    for f in &mut out.faces[start_f..] {
-                        f.op_id = op_id;
-                    }
-                    out
+        let mut out = match op {
+            BoolOp::Union => {
+                let mut out = a_op.as_ref().clone();
+                let start_f = out.faces.len();
+                out.append_mesh(b);
+                for f in &mut out.faces[start_f..] {
+                    f.op_id = op_id;
                 }
-                BoolOp::Difference => a_op.as_ref().clone(),
-                BoolOp::Intersect => PolyMesh::new(),
-            },
-            Provenance::default(),
-            None,
-        ));
+                out
+            }
+            BoolOp::Difference => a_op.as_ref().clone(),
+            BoolOp::Intersect => PolyMesh::new(),
+        };
+        sanitize_face_uvs(&mut out);
+        return Ok((out, Provenance::default(), None));
     }
 
-    if let Some(result) = boxes::combine(a_op.as_ref(), b, [bb_a, bb_b], op, b_name, op_id) {
+    if let Some(mut result) = boxes::combine(a_op.as_ref(), b, [bb_a, bb_b], op, b_name, op_id) {
+        sanitize_face_uvs(&mut result);
         return Ok((result, Provenance::default(), None));
     }
 
@@ -8011,5 +8018,145 @@ mod tests {
             assert!(!hole_faces.is_empty());
             assert!(hole_faces.iter().all(|f| f.uvs.is_empty()), "{label}: new bore faces must have empty UVs");
         }
+    }
+
+    #[test]
+    fn local_patch_recovers_all_geometrically_unchanged_triangle_uvs_and_fast_paths_sanitize() {
+        // 768-face triangulated cube (6 * 8 * 8 * 2 = 768 tris) exercises LocalPatch's 1-ring buffer.
+        let sub = crate::deform::subdivide_for_deform(&crate::primitives::make_box(4.0, 4.0, 4.0, 1), 'x', 4, 1);
+        let sub = crate::deform::subdivide_for_deform(&sub, 'y', 4, 1);
+        let sub = crate::deform::subdivide_for_deform(&sub, 'z', 4, 1);
+        let mut cube768 = sub.triangulated();
+        assert_eq!(cube768.faces.len(), 768);
+        crate::uv::unwrap_lscm(&mut cube768, 66.0, 0.02).expect("unwrap 768-tri cube");
+
+        // Record every original triangle's sorted quantized position key -> (pos, uv) map.
+        let qpos = |p: Vec3| -> [i64; 3] {
+            [
+                (p.x * 1e5).round() as i64,
+                (p.y * 1e5).round() as i64,
+                (p.z * 1e5).round() as i64,
+            ]
+        };
+        let tri_key = |m: &PolyMesh, f: &Face| -> Option<[[i64; 3]; 3]> {
+            if f.verts.len() != 3 {
+                return None;
+            }
+            let mut ks = [
+                qpos(m.verts[f.verts[0]]),
+                qpos(m.verts[f.verts[1]]),
+                qpos(m.verts[f.verts[2]]),
+            ];
+            ks.sort_unstable();
+            Some(ks)
+        };
+        let mut orig_tris: std::collections::HashMap<[[i64; 3]; 3], [([i64; 3], [f32; 2]); 3]> =
+            std::collections::HashMap::with_capacity(cube768.faces.len());
+        for f in &cube768.faces {
+            let k = tri_key(&cube768, f).expect("tri");
+            let corners = [
+                (qpos(cube768.verts[f.verts[0]]), f.uvs[0]),
+                (qpos(cube768.verts[f.verts[1]]), f.uvs[1]),
+                (qpos(cube768.verts[f.verts[2]]), f.uvs[2]),
+            ];
+            orig_tris.insert(k, corners);
+        }
+
+        let mut cyl = crate::primitives::make_cylinder(0.45, 1.4, 24, 2);
+        cyl.rotate_deg(0.0, 90.0, 0.0);
+        cyl.translate(Vec3::new(2.0, 0.0, 0.0));
+
+        let (cut_borrowed, prov, _) =
+            boolean_op_unchecked_core(OperandA::Borrowed(&cube768), &cyl, BoolOp::Difference, Some("hole"), 3, true)
+                .expect("borrowed 768-tri cut");
+        assert!(prov.kept_prefix > 0, "local splice must run on 768-tri cube");
+        let (cut_owned, _) =
+            boolean_op_owned_certified(cube768.clone(), None, &cyl, BoolOp::Difference, Some("hole"), 3)
+                .expect("owned 768-tri cut");
+
+        for (label, res) in [("borrowed", &cut_borrowed), ("owned", &cut_owned)] {
+            let inv = crate::invariants::MeshInvariants::compute(res);
+            assert!(
+                inv.watertight && inv.non_manifold_edges == 0 && inv.non_manifold_verts == 0 && inv.boundary_edges == 0,
+                "{label}: {inv:?}"
+            );
+            let mut preserved_count = 0usize;
+            for f in &res.faces {
+                assert!(f.uvs.is_empty() || f.uvs.len() == f.verts.len(), "{label}: UV len mismatch");
+                if let Some(k) = tri_key(res, f) {
+                    if let Some(expected_corners) = orig_tris.get(&k) {
+                        // Every geometrically unchanged original triangle (including LocalPatch 1-ring buffer)
+                        // must retain its exact per-corner UVs.
+                        assert_eq!(
+                            f.uvs.len(),
+                            3,
+                            "{label}: geometrically unchanged triangle lost UVs"
+                        );
+                        for (&vi, &uv) in f.verts.iter().zip(&f.uvs) {
+                            let qp = qpos(res.verts[vi]);
+                            let exp = expected_corners
+                                .iter()
+                                .find(|&&(cp, _)| cp == qp)
+                                .expect("corner match")
+                                .1;
+                            assert!(
+                                (uv[0] - exp[0]).abs() < 1e-6 && (uv[1] - exp[1]).abs() < 1e-6,
+                                "{label}: corner UV {uv:?} != {exp:?}"
+                            );
+                        }
+                        preserved_count += 1;
+                    }
+                }
+            }
+            assert!(preserved_count > 700, "{label}: expected >700 preserved tris, got {preserved_count}");
+        }
+
+        // Fast paths (empty tool, disjoint operands, box-vs-box combine) must sanitize malformed UVs.
+        let mut malformed_box = crate::primitives::make_box(2.0, 2.0, 2.0, 1);
+        for f in &mut malformed_box.faces {
+            f.uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        }
+        // Corrupt an uncut face (-X, x = -1) so even boxes::combine's uncut keep_face path must sanitize it.
+        let neg_x_fi = malformed_box
+            .faces
+            .iter()
+            .position(|f| f.verts.iter().all(|&vi| (malformed_box.verts[vi].x + 1.0).abs() < 1e-6))
+            .expect("-X face");
+        malformed_box.faces[neg_x_fi].uvs = vec![[0.1, 0.2]]; // malformed: len 1 != verts.len() 4
+
+        let empty = PolyMesh::new();
+        let mut disjoint_box = crate::primitives::make_box(1.0, 1.0, 1.0, 2);
+        disjoint_box.translate(Vec3::new(10.0, 0.0, 0.0));
+        disjoint_box.faces[0].uvs = vec![[0.5, 0.5], [0.6, 0.6]]; // malformed
+        let mut overlap_box = crate::primitives::make_box(1.0, 1.0, 1.0, 3);
+        overlap_box.translate(Vec3::new(0.8, 0.0, 0.0));
+
+        for (label, expect_surviving_uv, res) in [
+            ("empty_diff", true, boolean_op(&malformed_box, &empty, BoolOp::Difference, None, 4).unwrap()),
+            ("empty_union", true, boolean_op(&malformed_box, &empty, BoolOp::Union, None, 4).unwrap()),
+            ("disjoint_diff", true, boolean_op(&malformed_box, &disjoint_box, BoolOp::Difference, None, 4).unwrap()),
+            ("disjoint_union", true, boolean_op(&malformed_box, &disjoint_box, BoolOp::Union, None, 4).unwrap()),
+            ("boxes_combine_diff", false, boolean_op(&malformed_box, &overlap_box, BoolOp::Difference, None, 4).unwrap()),
+            ("boxes_combine_union", false, boolean_op(&malformed_box, &overlap_box, BoolOp::Union, None, 4).unwrap()),
+        ] {
+            for f in &res.faces {
+                assert!(
+                    f.uvs.is_empty() || f.uvs.len() == f.verts.len(),
+                    "{label}: fast path leaked malformed UVs ({} vs {})",
+                    f.uvs.len(),
+                    f.verts.len()
+                );
+            }
+            if expect_surviving_uv {
+                assert!(
+                    res.faces.iter().any(|f| !f.uvs.is_empty()),
+                    "{label}: valid UVs on untouched faces should still survive"
+                );
+            }
+        }
+        // On boxes::combine with a valid uncut -X face, its valid UVs survive intact.
+        malformed_box.faces[neg_x_fi].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let clean_box_cut = boolean_op(&malformed_box, &overlap_box, BoolOp::Difference, None, 4).unwrap();
+        assert!(clean_box_cut.faces.iter().any(|f| f.uvs.len() == 4));
     }
 }

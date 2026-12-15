@@ -65,6 +65,7 @@ impl<'a> Bytes<'a> {
 }
 
 const MAX_TTC_FONTS: usize = 1024;
+const MAX_SFNT_TABLES: usize = 256;
 
 struct Sfnt<'a> {
     file: Bytes<'a>,
@@ -78,14 +79,14 @@ impl<'a> Sfnt<'a> {
         let magic = data
             .get(..4)
             .ok_or_else(|| "expected a TrueType .ttf or .ttc font".to_string())?;
-        let dir_offset = match magic {
+        let (ttc_header_len, dir_offset) = match magic {
             b"\0\x01\0\0" | b"true" => {
                 if font_index != 0 {
                     return Err(format!(
                         "standalone TrueType .ttf only has font index 0 (got {font_index})"
                     ));
                 }
-                0
+                (0usize, 0usize)
             }
             b"ttcf" => {
                 let major = file.word(4)?;
@@ -130,15 +131,15 @@ impl<'a> Sfnt<'a> {
                 if !matches!(sfnt_tag, b"\0\x01\0\0" | b"true") {
                     return Err("TTC member is not a TrueType (glyf) font".into());
                 }
-                offset
+                (header_len, offset)
             }
             _ => return Err("expected a TrueType .ttf or .ttc font".into()),
         };
 
         let header = file.slice(dir_offset, 12)?;
         let num_tables = header.word(4)? as usize;
-        if num_tables == 0 {
-            return Err("TTF empty table directory".into());
+        if num_tables == 0 || num_tables > MAX_SFNT_TABLES {
+            return Err("TTF invalid table count".into());
         }
         let records_len = num_tables
             .checked_mul(16)
@@ -147,6 +148,26 @@ impl<'a> Sfnt<'a> {
             .checked_add(records_len)
             .ok_or("TTF table directory overflow")?;
         let dir = file.slice(dir_offset, dir_len)?;
+        let dir_end = dir_offset
+            .checked_add(dir_len)
+            .ok_or("TTF table directory overflow")?;
+        for i in 0..num_tables {
+            let record = dir.slice(12 + i * 16, 16)?;
+            let table_off = record.long(8)?;
+            let table_len = record.long(12)?;
+            let table_end = table_off
+                .checked_add(table_len)
+                .ok_or("TTF table offset overflow")?;
+            file.slice(table_off, table_len)?;
+            if table_off < ttc_header_len {
+                return Err("TTF table overlaps TTC header".into());
+            }
+            if (table_off >= dir_offset && table_off < dir_end)
+                || (table_off < dir_end && table_end > dir_offset)
+            {
+                return Err("TTF table overlaps SFNT directory".into());
+            }
+        }
         Ok(Self {
             file,
             dir,

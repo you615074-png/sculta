@@ -513,10 +513,63 @@ fn truetype_collection_malformed_and_truncated_rejected() {
 
     // Corrupt table record offset inside TTC member.
     {
-        let mut bad = ttc;
+        let mut bad = ttc.clone();
         let dir_off = u32::from_be_bytes([bad[12], bad[13], bad[14], bad[15]]) as usize;
         bad[dir_off + 20..dir_off + 24].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(TrueTypeFont::from_bytes(&bad).is_err());
+    }
+
+    // Table count exceeding MAX_SFNT_TABLES (256), even when file is padded large enough.
+    {
+        let mut big = font0.clone();
+        big.resize(12 + 257 * 16 + 64, 0);
+        big[4..6].copy_from_slice(&257u16.to_be_bytes());
+        assert!(
+            TrueTypeFont::from_bytes(&big).is_err(),
+            "accepted numTables=257 exceeding upper limit"
+        );
+    }
+
+    // Table record overlapping standalone SFNT header or table directory must be rejected.
+    {
+        let num_tables = u16::from_be_bytes([font0[4], font0[5]]) as usize;
+        let dir_end = (12 + num_tables * 16) as u32;
+        for overlap_off in [0u32, 4, 12, dir_end - 4] {
+            let mut bad = font0.clone();
+            bad[20..24].copy_from_slice(&overlap_off.to_be_bytes());
+            assert!(
+                TrueTypeFont::from_bytes(&bad).is_err(),
+                "accepted TTF table overlapping SFNT header/directory at {overlap_off}"
+            );
+        }
+    }
+
+    // Table record inside TTC overlapping TTC header or SFNT directory must be rejected.
+    {
+        let dir_off = u32::from_be_bytes([ttc[12], ttc[13], ttc[14], ttc[15]]);
+        let num_tables = u16::from_be_bytes([ttc[dir_off as usize + 4], ttc[dir_off as usize + 5]]) as u32;
+        let dir_end = dir_off + 12 + num_tables * 16;
+        for overlap_off in [0u32, 12, dir_off, dir_off + 12, dir_end - 4] {
+            let mut bad = ttc.clone();
+            let rec_off_pos = dir_off as usize + 20;
+            bad[rec_off_pos..rec_off_pos + 4].copy_from_slice(&overlap_off.to_be_bytes());
+            assert!(
+                TrueTypeFont::from_bytes(&bad).is_err(),
+                "accepted TTC table overlapping header/directory at {overlap_off}"
+            );
+        }
+        // Table starting before font 1's SFNT directory and extending into it must be rejected.
+        let ttc2 = ttc_fixture(2, &[&font0, &font0]);
+        let dir1_off = u32::from_be_bytes([ttc2[16], ttc2[17], ttc2[18], ttc2[19]]);
+        let mut bad_span = ttc2;
+        let rec_pos = dir1_off as usize + 12;
+        // Point table 0 of face 1 to start 8 bytes before dir1_off with length 32 (crosses into dir1).
+        bad_span[rec_pos + 8..rec_pos + 12].copy_from_slice(&(dir1_off - 8).to_be_bytes());
+        bad_span[rec_pos + 12..rec_pos + 16].copy_from_slice(&32u32.to_be_bytes());
+        assert!(
+            TrueTypeFont::from_bytes_index(&bad_span, 1).is_err(),
+            "accepted TTC table spanning across SFNT directory"
+        );
     }
 }
 
