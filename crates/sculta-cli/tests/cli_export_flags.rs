@@ -273,3 +273,110 @@ fn eval_supports_camera_flag_with_fast_and_studio_quality() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn camera_file_limit_non_regular_malformed_and_extreme_projection_preserve_existing_outputs() {
+    let dir = std::env::temp_dir().join(format!("sculta_camera_hardening_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test dir");
+
+    let script = "p = box(1, 1, 1)\n";
+    let prev_glb = dir.join("prev.glb");
+    let prev_png = dir.join("prev.png");
+    let glb_sentinel = b"PREVIOUS_GLB_CONTENT";
+    let png_sentinel = b"PREVIOUS_PNG_CONTENT";
+    std::fs::write(&prev_glb, glb_sentinel).expect("write glb sentinel");
+    std::fs::write(&prev_png, png_sentinel).expect("write png sentinel");
+
+    // 1. Oversized (> 64 KiB) valid JSON camera file must be rejected without touching outputs.
+    let huge_cam = dir.join("oversized.json");
+    let mut padded = vec![b' '; 65 * 1024];
+    padded.extend_from_slice(
+        br#"{"eye":[0,-3,0],"target":[0,0,0],"up":[0,0,1],"width":64,"height":64,"ortho_height":2}"#,
+    );
+    std::fs::write(&huge_cam, &padded).expect("write oversized camera");
+
+    // 2. Malformed JSON camera file.
+    let malformed_cam = dir.join("malformed.json");
+    std::fs::write(&malformed_cam, "{").expect("write malformed camera");
+
+    // 3. Extreme near-zero ortho_height and fov_y_degrees (1e-13).
+    let tiny_ortho_cam = dir.join("tiny_ortho.json");
+    std::fs::write(
+        &tiny_ortho_cam,
+        r#"{"eye":[0,-3,0],"target":[0,0,0],"up":[0,0,1],"width":64,"height":64,"ortho_height":1e-13}"#,
+    )
+    .expect("write tiny ortho camera");
+    let tiny_fov_cam = dir.join("tiny_fov.json");
+    std::fs::write(
+        &tiny_fov_cam,
+        r#"{"eye":[0,-3,0],"target":[0,0,0],"up":[0,0,1],"width":64,"height":64,"fov_y_degrees":1e-13}"#,
+    )
+    .expect("write tiny fov camera");
+
+    // 4. Non-regular path (directory).
+    let dir_cam = dir.join("cam_dir");
+    std::fs::create_dir_all(&dir_cam).expect("create dir camera");
+
+    for (label, cam_file) in [
+        ("oversized", &huge_cam),
+        ("malformed", &malformed_cam),
+        ("tiny_ortho", &tiny_ortho_cam),
+        ("tiny_fov", &tiny_fov_cam),
+        ("directory", &dir_cam),
+    ] {
+        let cam_str = cam_file.to_str().unwrap();
+        for quality in ["fast", "studio"] {
+            // `eval --out prev.glb --render prev.png --camera <bad>` must fail BEFORE replacing prev.glb or prev.png.
+            let (code, err) = run_sculta(
+                &[
+                    "eval",
+                    "--out",
+                    prev_glb.to_str().unwrap(),
+                    "--render",
+                    prev_png.to_str().unwrap(),
+                    "--camera",
+                    cam_str,
+                    "--quality",
+                    quality,
+                    "-",
+                ],
+                script,
+            );
+            assert_eq!(code, 1, "eval {label} {quality} should exit 1: {err}");
+            assert_eq!(
+                std::fs::read(&prev_glb).unwrap(),
+                glb_sentinel,
+                "eval {label} {quality} must preserve existing GLB"
+            );
+            assert_eq!(
+                std::fs::read(&prev_png).unwrap(),
+                png_sentinel,
+                "eval {label} {quality} must preserve existing PNG"
+            );
+
+            // `render --out prev.png --camera <bad>` must also fail and preserve prev.png.
+            let (code_r, err_r) = run_sculta(
+                &[
+                    "render",
+                    "--out",
+                    prev_png.to_str().unwrap(),
+                    "--camera",
+                    cam_str,
+                    "--quality",
+                    quality,
+                    "-",
+                ],
+                script,
+            );
+            assert_eq!(code_r, 1, "render {label} {quality} should exit 1: {err_r}");
+            assert_eq!(
+                std::fs::read(&prev_png).unwrap(),
+                png_sentinel,
+                "render {label} {quality} must preserve existing PNG"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

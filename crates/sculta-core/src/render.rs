@@ -18,7 +18,7 @@ mod camera;
 mod shading;
 mod shadow;
 pub mod texture;
-pub use camera::Camera;
+pub use camera::{Camera, MAX_CAMERA_DIM, MAX_FOV_Y_DEGREES, MIN_FOV_Y_DEGREES, MIN_ORTHO_HEIGHT};
 use camera::Frame;
 pub use texture::{decode_png, DecodedImage};
 
@@ -78,6 +78,15 @@ struct Framebuffer {
     rgb: Vec<u8>,
     alpha: Vec<u8>,
     zbuf: Vec<f32>,
+}
+
+/// Returns `true` iff `proj` is finite and stays inside `TriCoverage`'s 1/16-pixel snap
+/// limit (`|(v * 16.0).round()| < 2^50`), so triangles cannot be silently dropped as blank frames.
+#[inline]
+fn projected_vertex_in_range(proj: [f32; 3]) -> bool {
+    proj.iter().all(|v| v.is_finite())
+        && (f64::from(proj[0]) * 16.0).round().abs() < 2f64.powi(50)
+        && (f64::from(proj[1]) * 16.0).round().abs() < 2f64.powi(50)
 }
 
 /// Which pixel centres a screen triangle covers, decided exactly.
@@ -1400,8 +1409,8 @@ fn render_framebuffer_fast(
                     let [x, y, d] = frame.project(p);
                     let bd = frame.buffer_depth(d);
                     let proj = [x as f32, y as f32, bd as f32];
-                    if !proj.iter().all(|v| v.is_finite()) {
-                        return Err("cannot render mesh with non-finite projected vertices".into());
+                    if !projected_vertex_in_range(proj) {
+                        return Err("cannot render mesh: projected vertex coordinates exceed rasterizer range".into());
                     }
                     *dst = proj;
                 }
@@ -1438,8 +1447,8 @@ fn render_framebuffer_fast(
                     let sy = cy - (p.dot(cam.up) - v_mid) * scale;
                     let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
                     let proj = [sx as f32, sy as f32, sz as f32];
-                    if !proj.iter().all(|v| v.is_finite()) {
-                        return Err("cannot render mesh with non-finite projected vertices".into());
+                    if !projected_vertex_in_range(proj) {
+                        return Err("cannot render mesh: projected vertex coordinates exceed rasterizer range".into());
                     }
                     *dst = proj;
                 }
@@ -2544,9 +2553,10 @@ fn render_framebuffer_studio(
                         let [x, y, d] = frame.project(p);
                         let bd = frame.buffer_depth(d);
                         let proj = [x as f32, y as f32, bd as f32];
-                        if !proj.iter().all(|v| v.is_finite()) {
+                        if !projected_vertex_in_range(proj) {
                             return Err(
-                                "cannot render mesh with non-finite projected vertices".into(),
+                                "cannot render mesh: projected vertex coordinates exceed rasterizer range"
+                                    .into(),
                             );
                         }
                         *dst = proj;
@@ -2589,9 +2599,10 @@ fn render_framebuffer_studio(
                         let sy = cy - (p.dot(cam.up) - v_mid) * scale;
                         let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
                         let proj = [sx as f32, sy as f32, sz as f32];
-                        if !proj.iter().all(|v| v.is_finite()) {
+                        if !projected_vertex_in_range(proj) {
                             return Err(
-                                "cannot render mesh with non-finite projected vertices".into(),
+                                "cannot render mesh: projected vertex coordinates exceed rasterizer range"
+                                    .into(),
                             );
                         }
                         *dst = proj;

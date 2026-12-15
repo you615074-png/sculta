@@ -1547,28 +1547,83 @@ fn non_finite_vertices_and_nan_materials_and_huge_emissive_are_handled_safely() 
     )
     .is_err());
 
-    // 1b. Extreme camera ortho_height = 1e-40 overflows finite f64 projections to f32::INFINITY;
-    //     both Fast and Studio modes must reject with Err instead of returning a silent blank PNG.
+    // 1b. Extreme camera ortho_height / fov_y_degrees (both 1e-40 and 1e-13) and huge meshes
+    //     whose projected vertices exceed TriCoverage's snap limit must return Err in both Fast
+    //     and Studio modes instead of silently producing a blank background PNG.
     let unit_box = make_box(1.0, 1.0, 1.0, 0);
-    let overflow_cam = Camera {
-        eye: [0.0, -3.0, 0.0],
-        target: [0.0, 0.0, 0.0],
-        up: [0.0, 0.0, 1.0],
-        width: 128,
-        height: 128,
-        ortho_height: Some(1e-40),
-        fov_y_degrees: None,
-    };
-    assert!(
-        render_camera_png_bytes_with_quality(&unit_box, &overflow_cam, RenderQuality::Fast)
-            .is_err(),
-        "Fast mode must reject f64->f32 projection overflow"
-    );
-    assert!(
-        render_camera_png_bytes_with_quality(&unit_box, &overflow_cam, RenderQuality::Studio)
-            .is_err(),
-        "Studio mode must reject f64->f32 projection overflow"
-    );
+    for bad_cam in [
+        Camera {
+            eye: [0.0, -3.0, 0.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            width: 128,
+            height: 128,
+            ortho_height: Some(1e-40),
+            fov_y_degrees: None,
+        },
+        Camera {
+            eye: [0.0, -3.0, 0.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            width: 64,
+            height: 64,
+            ortho_height: Some(1e-13),
+            fov_y_degrees: None,
+        },
+        Camera {
+            eye: [0.0, -3.0, 0.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            width: 64,
+            height: 64,
+            ortho_height: None,
+            fov_y_degrees: Some(1e-13),
+        },
+    ] {
+        assert!(
+            render_camera_png_bytes_with_quality(&unit_box, &bad_cam, RenderQuality::Fast)
+                .is_err(),
+            "Fast mode must reject extreme camera {bad_cam:?}"
+        );
+        assert!(
+            render_camera_png_bytes_with_quality(&unit_box, &bad_cam, RenderQuality::Studio)
+                .is_err(),
+            "Studio mode must reject extreme camera {bad_cam:?}"
+        );
+    }
+
+    let huge_box = make_box(1e15, 1e15, 1e15, 0);
+    for normal_cam in [
+        Camera {
+            eye: [0.0, -3.0, 0.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            width: 64,
+            height: 64,
+            ortho_height: Some(2.0),
+            fov_y_degrees: None,
+        },
+        Camera {
+            eye: [0.0, -3.0, 0.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            width: 64,
+            height: 64,
+            ortho_height: None,
+            fov_y_degrees: Some(45.0),
+        },
+    ] {
+        assert!(
+            render_camera_png_bytes_with_quality(&huge_box, &normal_cam, RenderQuality::Fast)
+                .is_err(),
+            "Fast mode must reject projected vertices beyond rasterizer snap limit"
+        );
+        assert!(
+            render_camera_png_bytes_with_quality(&huge_box, &normal_cam, RenderQuality::Studio)
+                .is_err(),
+            "Studio mode must reject projected vertices beyond rasterizer snap limit"
+        );
+    }
 
     // 2. NaN metallic/roughness/ior must fall back to finite defaults and render visibly (not black NaN).
     let mut nan_mat_box = make_box(1.2, 1.2, 1.2, 0);

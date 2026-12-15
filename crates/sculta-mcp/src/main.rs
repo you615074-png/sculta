@@ -7,10 +7,9 @@
 //!   4. `export`  — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via Blender bridge), or 4-view `.png`
 
 use sculta_core::invariants::DisplayVolume;
-use sculta_core::math::Vec3;
 use sculta_core::render::{
     render_camera_png_bytes_with_quality, render_view_png_bytes_with_quality, Camera,
-    PreviewOptions, RenderQuality,
+    PreviewOptions, RenderQuality, MAX_CAMERA_DIM,
 };
 use sculta_core::{Scene, SceneError};
 use sculta_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
@@ -38,8 +37,6 @@ fn check_out_paths(paths: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
-
-const MAX_CAMERA_DIM: usize = 2048;
 
 struct ExportOptions<'a> {
     part: Option<&'a str>,
@@ -351,38 +348,7 @@ fn parse_camera(args: &Value) -> Result<Option<Camera>, String> {
     let ortho_height = opt_camera_f64(obj, "ortho_height")?;
     let fov_y_degrees = opt_camera_f64(obj, "fov_y_degrees")?;
 
-    let eye_v = Vec3::from_array(eye);
-    let target_v = Vec3::from_array(target);
-    let up_v = Vec3::from_array(up);
-    let dir = target_v - eye_v;
-    if !dir.is_finite() || !dir.len().is_finite() || dir.len() <= 1e-15 {
-        return Err(
-            "ERR: 'camera.eye' and 'camera.target' must define a finite non-zero view direction"
-                .into(),
-        );
-    }
-    if !up_v.len().is_finite() || up_v.len() <= 1e-15 {
-        return Err("ERR: 'camera.up' must be a finite non-zero vector".into());
-    }
-    let right = dir.normalized().cross(up_v.normalized()).normalized();
-    if !right.is_finite() || right.len_sq() < 0.99 {
-        return Err("ERR: 'camera.up' must not be parallel to 'camera.target - camera.eye'".into());
-    }
-    match (ortho_height, fov_y_degrees) {
-        (Some(h), None) if h > 0.0 && (height as f64 / h).is_finite() => {}
-        (None, Some(a))
-            if a > 0.0
-                && a < 180.0
-                && (height as f64 * 0.5 / (a.to_radians() * 0.5).tan()).is_finite() => {}
-        _ => {
-            return Err(
-                "ERR: 'camera' must supply exactly one of positive 'ortho_height' or 'fov_y_degrees' in (0, 180)"
-                    .into(),
-            );
-        }
-    }
-
-    Ok(Some(Camera {
+    let camera = Camera {
         eye,
         target,
         up,
@@ -390,7 +356,10 @@ fn parse_camera(args: &Value) -> Result<Option<Camera>, String> {
         height,
         ortho_height,
         fov_y_degrees,
-    }))
+    };
+    camera.validate().map_err(|e| format!("ERR: camera: {e}"))?;
+
+    Ok(Some(camera))
 }
 
 // Validate even fused export options before eval can change the scene.
@@ -2381,6 +2350,8 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
             json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128 } }),
             json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 45, "ortho_height": 2.0 } }),
             json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 180.0 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 1e-13 } }),
+            json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "ortho_height": 1e-13 } }),
             json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "ortho_height": -1.0 } }),
             json!({ "camera": { "eye": [0,-3,0], "target": [0,0,0], "up": [0,0,1], "width": 128, "height": 128, "fov_y_degrees": 45, "extra": 1 } }),
             json!({ "camera": valid_cam, "size": 128 }),
@@ -2502,6 +2473,121 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
             .find("sync: rev=r5 render=r5(ok) export=r4(stale)")
             .expect("post-partial-failure sync line");
         assert!(sync_pos5 > err_pos, "sync line must follow partial error:\n{}", r5.text);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extreme_camera_and_rasterizer_overflow_fail_without_overwriting_png_or_marking_rendered() {
+        let tmp = std::env::temp_dir().join(format!("sculta-mcp-cam-overflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let existing_png = tmp.join("existing.png");
+        let sentinel = b"SENTINEL_PNG_BYTES";
+        std::fs::write(&existing_png, sentinel).unwrap();
+
+        let mut scene = Scene::new();
+        // Establish initial render at r1, then mutate to r2 so render is stale.
+        let init_png = tmp.join("init.png");
+        let r1 = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": "p = box(1, 1, 1)", "out": [init_png.to_str().unwrap()], "size": 64, "view": "iso" }),
+        );
+        assert!(!r1.is_error, "{}", r1.text);
+        let r2 = handle_tool_call(&mut scene, "eval", &json!({ "code": "p = box(1, 1, 1)" }));
+        assert!(!r2.is_error, "{}", r2.text);
+        assert!(scene.is_stale_since_render());
+        let rev_r2 = scene.revision();
+
+        // 1. Extreme near-zero ortho_height and fov_y_degrees (1e-13) rejected across both qualities
+        //    and both eval/export without mutating scene, overwriting PNG, or calling mark_rendered.
+        for quality in ["fast", "studio"] {
+            for proj in [
+                json!({ "ortho_height": 1e-13 }),
+                json!({ "fov_y_degrees": 1e-13 }),
+            ] {
+                let mut cam = json!({
+                    "eye": [0.0, -3.0, 0.0],
+                    "target": [0.0, 0.0, 0.0],
+                    "up": [0.0, 0.0, 1.0],
+                    "width": 64,
+                    "height": 64
+                });
+                for (k, v) in proj.as_object().unwrap() {
+                    cam[k] = v.clone();
+                }
+
+                let re = handle_tool_call(
+                    &mut scene,
+                    "eval",
+                    &json!({
+                        "code": "p = box(2, 2, 2)",
+                        "out": [existing_png.to_str().unwrap()],
+                        "quality": quality,
+                        "camera": cam
+                    }),
+                );
+                assert!(re.is_error, "eval {quality} {proj} must fail: {}", re.text);
+                assert_eq!(scene.revision(), rev_r2);
+                assert!(scene.is_stale_since_render());
+                assert_eq!(std::fs::read(&existing_png).unwrap(), sentinel);
+
+                let rx = handle_tool_call(
+                    &mut scene,
+                    "export",
+                    &json!({
+                        "path": existing_png.to_str().unwrap(),
+                        "quality": quality,
+                        "camera": cam
+                    }),
+                );
+                assert!(rx.is_error, "export {quality} {proj} must fail: {}", rx.text);
+                assert!(scene.is_stale_since_render());
+                assert_eq!(std::fs::read(&existing_png).unwrap(), sentinel);
+            }
+        }
+
+        // 2. Valid camera projecting a huge mesh past TriCoverage's snap range must fail in both
+        //    Fast and Studio modes without overwriting PNG or clearing render staleness.
+        let r3 = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": "huge = box(1e15, 1e15, 1e15)" }),
+        );
+        assert!(!r3.is_error, "{}", r3.text);
+        assert!(scene.is_stale_since_render());
+        for quality in ["fast", "studio"] {
+            for proj in [
+                json!({ "ortho_height": 1.0 }),
+                json!({ "fov_y_degrees": 45.0 }),
+            ] {
+                let mut cam = json!({
+                    "eye": [0.0, -3.0, 0.0],
+                    "target": [0.0, 0.0, 0.0],
+                    "up": [0.0, 0.0, 1.0],
+                    "width": 64,
+                    "height": 64
+                });
+                for (k, v) in proj.as_object().unwrap() {
+                    cam[k] = v.clone();
+                }
+                let rx = handle_tool_call(
+                    &mut scene,
+                    "export",
+                    &json!({
+                        "path": existing_png.to_str().unwrap(),
+                        "part": "huge",
+                        "quality": quality,
+                        "camera": cam
+                    }),
+                );
+                assert!(rx.is_error, "huge export {quality} {proj} must fail: {}", rx.text);
+                assert!(scene.is_stale_since_render(), "failed render must not mark_rendered");
+                assert_eq!(std::fs::read(&existing_png).unwrap(), sentinel);
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
