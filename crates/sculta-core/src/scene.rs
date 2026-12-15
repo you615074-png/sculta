@@ -131,6 +131,46 @@ fn opened_is_checked_path(checked: &Path, opened: &std::fs::Metadata) -> bool {
     }
 }
 
+/// The path the kernel reports for an opened file, read from the descriptor itself
+/// (`/proc/self/fd` on Linux/Android, `fcntl(F_GETPATH)` on Apple platforms). `None` where no
+/// such query exists, so callers fall back to [`opened_is_checked_path`].
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn opened_real_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn opened_real_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    const F_GETPATH: std::ffi::c_int = 50;
+    const MAXPATHLEN: usize = 1024;
+    extern "C" {
+        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    let mut buf = [0u8; MAXPATHLEN];
+    // SAFETY: `fcntl(F_GETPATH)` writes at most MAXPATHLEN bytes, NUL-terminated, into the
+    // provided buffer, which is exactly MAXPATHLEN bytes long and outlives the call; the
+    // descriptor is valid for as long as `file` is borrowed.
+    let rc = unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) };
+    if rc == -1 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0)?;
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+fn opened_real_path(_file: &std::fs::File) -> Option<std::path::PathBuf> {
+    None
+}
+
 const OVERLAP_HINT: &str = "Split the shells into separate parts or use union=true with mirror, array or radial.";
 
 #[derive(Debug, Error)]
@@ -889,10 +929,18 @@ impl Scene {
         if !meta.is_file() {
             return Err(format!("'{path_or_key}' is not a regular file"));
         }
-        if rooted && !opened_is_checked_path(&path, &meta) {
-            return Err(format!(
-                "filesystem import path '{path_or_key}' changed while it was opened"
-            ));
+        if rooted {
+            // Prefer the kernel's own answer for where the opened descriptor lives; it cannot
+            // be raced by renaming or re-linking path components after the open.
+            let inside = match opened_real_path(&file) {
+                Some(real) => self.path_within_roots(&real),
+                None => opened_is_checked_path(&path, &meta),
+            };
+            if !inside {
+                return Err(format!(
+                    "filesystem import path '{path_or_key}' changed while it was opened or is outside the allowed --root folder(s)"
+                ));
+            }
         }
         if meta.len() > max_bytes as u64 {
             return Err(too_big());
@@ -906,6 +954,49 @@ impl Scene {
             return Err(too_big());
         }
         Ok(std::borrow::Cow::Owned(out))
+    }
+
+    /// True when the canonical path `real` lies in `fs_import_root` or one of
+    /// [`Scene::fs_import_roots`] (each root resolved through symlinks first).
+    fn path_within_roots(&self, real: &Path) -> bool {
+        self.fs_import_root
+            .iter()
+            .chain(self.fs_import_roots().iter())
+            .filter_map(|root| std::fs::canonicalize(root).ok())
+            .any(|root| real.starts_with(root))
+    }
+
+    /// Every distinct encoded texture the scene keeps alive (deduplicated by `Arc` pointer):
+    /// current parts and instance prototypes, every undo frame and every saved checkpoint.
+    /// Budgets over this set cannot be bypassed by parking images in history.
+    pub fn retained_textures(&self) -> Vec<Arc<[u8]>> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut visit = |mesh: &PolyMesh| {
+            for m in &mesh.materials {
+                for t in [&m.base_color_tex, &m.emissive_tex].into_iter().flatten() {
+                    if seen.insert(Arc::as_ptr(&t.data).cast::<u8>() as usize) {
+                        out.push(Arc::clone(&t.data));
+                    }
+                }
+            }
+        };
+        let frames = self
+            .history
+            .undo_stack
+            .iter()
+            .chain(self.history.snapshots.values());
+        for (parts, instances) in std::iter::once((&self.parts, &self.instances))
+            .chain(frames.map(|f| (&f.parts, &f.instances)))
+        {
+            for part in parts.values() {
+                visit(&part.mesh);
+            }
+            for inst in instances.values().flatten() {
+                visit(&inst.mesh);
+            }
+        }
+        out
     }
 
     pub fn push_note(&mut self, note: impl Into<String>) {
@@ -3160,6 +3251,54 @@ mod tests {
             assert!(!opened_is_checked_path(&checked, &same));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The root check reads where the opened descriptor really lives, so a file moved out of the
+    /// root after it was opened (or reached through a swapped ancestor) is seen as outside.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn opened_descriptor_path_decides_root_membership() {
+        let base = std::env::temp_dir().join(format!("sculta_scene_fdpath_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("root")).expect("mkdir root");
+        std::fs::create_dir_all(base.join("outside")).expect("mkdir outside");
+        std::fs::write(base.join("root/x.bin"), b"inside").expect("write");
+        let mut scene = Scene::new();
+        scene.set_fs_import_roots(vec![base.join("root")]);
+        let file = std::fs::File::open(base.join("root/x.bin")).expect("open");
+        let real = opened_real_path(&file).expect("descriptor path");
+        assert!(scene.path_within_roots(&real), "{}", real.display());
+        // Same descriptor, object now lives outside the root: refused without any path re-query.
+        std::fs::rename(base.join("root/x.bin"), base.join("outside/x.bin")).expect("move out");
+        let real = opened_real_path(&file).expect("descriptor path");
+        assert!(!scene.path_within_roots(&real), "{}", real.display());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retained_textures_cover_history_and_checkpoints_once_per_arc() {
+        let tex = |byte: u8| crate::Texture {
+            name: "t".into(),
+            mime: "image/png",
+            data: Arc::from(vec![byte; 16]),
+            sampler: [0; 4],
+        };
+        let textured = |t: crate::Texture| {
+            let mut mesh = crate::primitives::make_box(1.0, 1.0, 1.0, 0);
+            let mat = crate::Material { base_color_tex: Some(t.clone()), emissive_tex: Some(t), ..Default::default() };
+            mesh.assign_material(mat, None);
+            mesh
+        };
+        let mut scene = Scene::new();
+        scene.set_part("a".to_string(), textured(tex(1))).expect("a");
+        scene.checkpoint("k");
+        scene.push_undo();
+        scene.remove_part("a").expect("del a");
+        scene.set_part("b".to_string(), textured(tex(2))).expect("b");
+        // a's image survives only in the undo stack and the checkpoint; it still counts, once.
+        assert_eq!(scene.retained_textures().len(), 2);
+        let total: usize = scene.retained_textures().iter().map(|d| d.len()).sum();
+        assert_eq!(total, 32);
     }
 
     #[cfg(unix)]

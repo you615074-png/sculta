@@ -598,3 +598,65 @@ fn review_small_input_checks() {
     let s = Scene::new();
     assert_eq!(&*s.read_resource_bytes(&quoted(&root.join("f.bin")), usize::MAX).expect("read"), b"abc");
 }
+
+/// Five distinct ~14.1 MiB PNG assets: any four fit the 64 MiB scene budget, five do not.
+fn budget_scene() -> Scene {
+    let mut s = strict();
+    s.allow_fs_import = false;
+    for i in 0..5u8 {
+        s.insert_asset(format!("t{i}.png"), png_rgb(4096, 1150, i));
+    }
+    s
+}
+
+#[test]
+fn texture_budget_counts_undo_history_and_checkpoints() {
+    let mut s = budget_scene();
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "a = box(1,1,1) | mat(\"a\", texture=\"t0.png\", emissive_texture=\"t1.png\")\n\
+         b = box(1,1,1) | mat(\"b\", texture=\"t2.png\")\n\
+         checkpoint(\"k\")",
+    )
+    .expect("three images");
+    // Deleting the parts leaves their images in the undo stack and the checkpoint.
+    eval_script(&mut s, Dialect::Pipe, "del(\"a\")\ndel(\"b\")").expect("delete");
+    assert!(s.get_part("a").is_err() && s.get_part("b").is_err());
+    eval_script(&mut s, Dialect::Pipe, "c = box(1,1,1) | mat(\"c\", texture=\"t3.png\")").expect("fourth fits");
+    let err = eval_script(&mut s, Dialect::Pipe, "d = box(1,1,1) | mat(\"d\", texture=\"t4.png\")").unwrap_err();
+    assert!(err.contains("scene texture budget"), "{err}");
+    // Images held by history are reused, not counted twice.
+    eval_script(&mut s, Dialect::Pipe, "e = box(1,1,1) | mat(\"e\", texture=\"t0.png\")").expect("reuse from history");
+    // t0..t2 in history, t3 on `c`, and `e` shares t0's allocation: still four images.
+    assert_eq!(s.retained_textures().len(), 4);
+}
+
+#[test]
+fn texture_budget_refreshes_after_undo_or_rollback_in_the_same_eval() {
+    for restore in ["undo()", "rollback(\"k\")"] {
+        let mut s = budget_scene();
+        eval_script(&mut s, Dialect::Pipe, "p = box(1,1,1)\ncheckpoint(\"k\")").expect("base");
+        // Four images held only by script variables, then the scene is restored: the variables
+        // and this evaluation's texture pool are dropped, so a fifth image fits again.
+        let script = format!(
+            "_x = box(1,1,1) | mat(\"x\", texture=\"t0.png\", emissive_texture=\"t1.png\")\n\
+             _y = box(1,1,1) | mat(\"y\", texture=\"t2.png\", emissive_texture=\"t3.png\")\n\
+             {restore}\n\
+             z = box(1,1,1) | mat(\"z\", texture=\"t4.png\")"
+        );
+        eval_script(&mut s, Dialect::Pipe, &script).unwrap_or_else(|e| panic!("{restore}: {e}"));
+        assert_eq!(s.retained_textures().len(), 1, "{restore}");
+        // Without a restore the same five images exceed the budget within one evaluation.
+        let mut s = budget_scene();
+        let err = eval_script(
+            &mut s,
+            Dialect::Pipe,
+            "_x = box(1,1,1) | mat(\"x\", texture=\"t0.png\", emissive_texture=\"t1.png\")\n\
+             _y = box(1,1,1) | mat(\"y\", texture=\"t2.png\", emissive_texture=\"t3.png\")\n\
+             z = box(1,1,1) | mat(\"z\", texture=\"t4.png\")",
+        )
+        .unwrap_err();
+        assert!(err.contains("scene texture budget"), "{err}");
+    }
+}

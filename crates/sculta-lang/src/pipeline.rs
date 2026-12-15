@@ -1619,30 +1619,33 @@ struct Parser<'a> {
     textures: Option<TexturePool>,
 }
 
-/// Distinct encoded images the scene would retain, so repeated `mat(texture=...)` bindings
-/// share one allocation and the total stays under [`sculta_core::scene::MAX_SCENE_TEXTURE_BYTES`].
+/// Textures read by `mat(texture=...)` during one evaluation. `by_key` lets a repeated key skip
+/// the read; `held` keeps this evaluation's images counted even before they reach the scene.
+/// Dropped on `undo()` / `rollback()`, which restore the scene and clear script variables.
 #[derive(Default)]
 struct TexturePool {
     by_key: HashMap<String, sculta_core::Texture>,
-    unique: Vec<Arc<[u8]>>,
-    bytes: usize,
+    held: Vec<Arc<[u8]>>,
 }
 
-impl TexturePool {
-    fn from_scene(scene: &Scene) -> Self {
-        let mut pool = Self::default();
-        for name in scene.part_names() {
-            let Ok(part) = scene.get_part(&name) else { continue };
-            for m in &part.materials {
+/// Add every texture of `val` (a mesh or a nested list of meshes) to `out`, once per `Arc`.
+fn collect_val_textures(val: &Val, seen: &mut std::collections::BTreeSet<usize>, out: &mut Vec<Arc<[u8]>>) {
+    match val {
+        Val::Mesh(mesh) => {
+            for m in &mesh.materials {
                 for t in [&m.base_color_tex, &m.emissive_tex].into_iter().flatten() {
-                    if !pool.unique.iter().any(|d| **d == *t.data) {
-                        pool.bytes += t.data.len();
-                        pool.unique.push(Arc::clone(&t.data));
+                    if seen.insert(Arc::as_ptr(&t.data).cast::<u8>() as usize) {
+                        out.push(Arc::clone(&t.data));
                     }
                 }
             }
         }
-        pool
+        Val::List(items) => {
+            for item in items {
+                collect_val_textures(item, seen, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1914,10 +1917,7 @@ impl<'a> Parser<'a> {
     fn read_png_texture(&mut self, path_or_key: &str, ctx: &str) -> Result<sculta_core::Texture, String> {
         const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
         use sculta_core::scene::{MAX_SCENE_TEXTURE_BYTES, MAX_TEXTURE_BYTES};
-        let pool = self
-            .textures
-            .get_or_insert_with(|| TexturePool::from_scene(self.scene));
-        if let Some(t) = pool.by_key.get(path_or_key) {
+        if let Some(t) = self.textures.as_ref().and_then(|p| p.by_key.get(path_or_key)) {
             return Ok(t.clone());
         }
         let bytes = self
@@ -1930,18 +1930,33 @@ impl<'a> Parser<'a> {
         sculta_core::render::texture::decode_png(&bytes).map_err(|e| {
             format!("{ctx}: texture '{path_or_key}' is not a valid 8-bit PNG: {e}")
         })?;
-        let data = match pool.unique.iter().find(|d| ***d == *bytes) {
+        // Everything still alive: the scene with its undo frames and checkpoints, script
+        // variables, and images read earlier in this evaluation (each `Arc` counted once).
+        let mut live = self.scene.retained_textures();
+        let mut seen: std::collections::BTreeSet<usize> = live
+            .iter()
+            .map(|d| Arc::as_ptr(d).cast::<u8>() as usize)
+            .collect();
+        for val in self.vars.values() {
+            collect_val_textures(val, &mut seen, &mut live);
+        }
+        let pool = self.textures.get_or_insert_with(TexturePool::default);
+        for d in &pool.held {
+            if seen.insert(Arc::as_ptr(d).cast::<u8>() as usize) {
+                live.push(Arc::clone(d));
+            }
+        }
+        let data = match live.iter().find(|d| ***d == *bytes) {
             Some(d) => Arc::clone(d),
             None => {
-                if pool.bytes.saturating_add(bytes.len()) > MAX_SCENE_TEXTURE_BYTES {
+                let used: usize = live.iter().map(|d| d.len()).sum();
+                if used.saturating_add(bytes.len()) > MAX_SCENE_TEXTURE_BYTES {
                     return Err(format!(
-                        "{ctx}: texture '{path_or_key}' would exceed the scene texture budget of {MAX_SCENE_TEXTURE_BYTES} bytes ({} already bound)",
-                        pool.bytes
+                        "{ctx}: texture '{path_or_key}' would exceed the scene texture budget of {MAX_SCENE_TEXTURE_BYTES} bytes ({used} bytes already held, including undo history and checkpoints)"
                     ));
                 }
                 let d: Arc<[u8]> = Arc::from(bytes.into_owned());
-                pool.bytes += d.len();
-                pool.unique.push(Arc::clone(&d));
+                pool.held.push(Arc::clone(&d));
                 d
             }
         };
@@ -3515,6 +3530,7 @@ impl<'a> Parser<'a> {
                     .rollback(tag)
                     .map_err(|e| format!("{ctx}: {e}"))?;
                 self.vars.clear();
+                self.textures = None;
                 for (k, &v) in self.scene.scalars() {
                     self.vars.insert(k.clone(), Val::Num(v));
                 }
@@ -3541,6 +3557,7 @@ impl<'a> Parser<'a> {
                     e => format!("{ctx}: {e}"),
                 })?;
                 self.vars.clear();
+                self.textures = None;
                 for (k, &v) in self.scene.scalars() {
                     self.vars.insert(k.clone(), Val::Num(v));
                 }
