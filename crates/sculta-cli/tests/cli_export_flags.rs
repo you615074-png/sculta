@@ -159,3 +159,117 @@ fn unsupported_later_format_preserves_existing_output() {
     }
     std::fs::remove_file(saved).expect("remove fixture");
 }
+
+#[test]
+fn eval_supports_camera_flag_with_fast_and_studio_quality() {
+    let dir = std::env::temp_dir().join(format!("sculta_eval_camera_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test dir");
+
+    let cam_path = dir.join("cam.json");
+    std::fs::write(
+        &cam_path,
+        r#"{
+            "eye": [3.0, -4.0, 2.4],
+            "target": [0.0, 0.0, 0.5],
+            "up": [0.0, 0.0, 1.0],
+            "width": 160,
+            "height": 96,
+            "fov_y_degrees": 42.0
+        }"#,
+    )
+    .expect("write camera json");
+
+    let script = r#"
+        floor = box(4, 4, 0.2, z0=0) | mat("floor", color=(0.8, 0.8, 0.8), roughness=0.9)
+        ball = sphere(0.65, at=(0, 0, 0.85)) | smooth(60) | mat("gold", color=(0.92, 0.78, 0.45), metallic=1.0, roughness=0.1)
+    "#;
+    let cam = cam_path.to_str().unwrap();
+
+    // 1. `sculta eval --camera --render` matches `sculta render --camera --out` in both fast and studio modes.
+    for quality in ["fast", "studio"] {
+        let eval_png = dir.join(format!("eval_{quality}.png"));
+        let eval_glb = dir.join(format!("eval_{quality}.glb"));
+        let render_png = dir.join(format!("render_{quality}.png"));
+
+        let (code, err) = run_sculta(
+            &[
+                "eval",
+                "--scene",
+                "--camera",
+                cam,
+                "--quality",
+                quality,
+                "--out",
+                eval_glb.to_str().unwrap(),
+                "--render",
+                eval_png.to_str().unwrap(),
+                "-",
+            ],
+            script,
+        );
+        assert_eq!(code, 0, "eval {quality}: {err}");
+        assert!(eval_glb.exists(), "GLB export should succeed alongside --camera --render");
+
+        let (code_r, err_r) = run_sculta(
+            &[
+                "render",
+                "--scene",
+                "--camera",
+                cam,
+                "--quality",
+                quality,
+                "--out",
+                render_png.to_str().unwrap(),
+                "-",
+            ],
+            script,
+        );
+        assert_eq!(code_r, 0, "render {quality}: {err_r}");
+
+        let eval_bytes = std::fs::read(&eval_png).expect("read eval png");
+        let render_bytes = std::fs::read(&render_png).expect("read render png");
+        assert_eq!(&eval_bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&eval_bytes[16..20], &160u32.to_be_bytes());
+        assert_eq!(&eval_bytes[20..24], &96u32.to_be_bytes());
+        assert_eq!(eval_bytes, render_bytes, "eval --camera must match render --camera ({quality})");
+    }
+
+    let fast_bytes = std::fs::read(dir.join("eval_fast.png")).unwrap();
+    let studio_bytes = std::fs::read(dir.join("eval_studio.png")).unwrap();
+    assert_ne!(fast_bytes, studio_bytes, "studio quality must differ from fast quality");
+
+    // 2. `sculta eval --camera --out preview.png` also works when PNG is passed via --out.
+    let out_png = dir.join("eval_out.png");
+    let (code, err) = run_sculta(
+        &[
+            "eval",
+            "--scene",
+            "--camera",
+            cam,
+            "--quality",
+            "studio",
+            "--out",
+            out_png.to_str().unwrap(),
+            "-",
+        ],
+        script,
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read(&out_png).unwrap(), studio_bytes);
+
+    // 3. Usage errors: missing file, or combining --camera with --size/--view, exit 2.
+    let unused_png = dir.join("unused.png");
+    let unused = unused_png.to_str().unwrap();
+    for args in [
+        &["eval", "--camera", "--render", unused, "-"][..],
+        &["eval", "--camera", cam, "--size", "128", "--render", unused, "-"][..],
+        &["eval", "--camera", cam, "--view", "iso", "--render", unused, "-"][..],
+    ] {
+        let (code, err) = run_sculta(args, script);
+        assert_eq!(code, 2, "{args:?} should exit 2: {err}");
+        assert!(!unused_png.exists());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

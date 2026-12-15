@@ -74,7 +74,11 @@ impl DecodedTexture {
         tex.mime == "image/png" || tex.data.starts_with(&PNG_SIG)
     }
 
-    /// Sample straight sRGB `[r, g, b, a]` in `0.0..=1.0` at UV `(u, v)`.
+    /// Sample straight sRGB `[r, g, b, a]` in `0.0..=1.0` at Sculta V-up UV `(u, v)`.
+    ///
+    /// Sculta stores mesh UVs in V-up convention (`v = 0` at bottom, `v = 1` at top;
+    /// `import.rs` and `export.rs` flip `1.0 - v` across the glTF V-down boundary), while
+    /// decoded PNG scanlines are top-down (`y = 0` at top), so `v` is flipped before wrapping.
     #[inline]
     pub(super) fn sample_rgba(&self, u: f32, v: f32) -> [f32; 4] {
         let w = self.image.width;
@@ -83,7 +87,8 @@ impl DecodedTexture {
             return [1.0; 4];
         }
         let u = if u.is_finite() { u } else { 0.0 };
-        let v = if v.is_finite() { v } else { 0.0 };
+        let v = if v.is_finite() { 1.0 - v } else { 1.0 };
+        let v = if v.is_finite() { v } else { 1.0 };
         if self.nearest {
             let uu = wrap_coord(u, self.wrap_s);
             let vv = wrap_coord(v, self.wrap_t);

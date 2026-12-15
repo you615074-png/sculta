@@ -1629,3 +1629,137 @@ fn non_finite_vertices_and_nan_materials_and_huge_emissive_are_handled_safely() 
         &hot_img.rgba[c..c + 4]
     );
 }
+
+#[test]
+fn studio_texture_v_axis_is_not_flipped_top_red_bottom_blue() {
+    // Top-down 4x4 PNG: top half (y = 0..2) is red, bottom half (y = 2..4) is blue.
+    let mut stripe_px = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4 {
+        let px = if y < 2 {
+            [245, 20, 20, 255]
+        } else {
+            [20, 20, 245, 255]
+        };
+        for _x in 0..4 {
+            stripe_px.extend_from_slice(&px);
+        }
+    }
+    let stripe_png = make_test_png(4, 4, 6, 0, &stripe_px, None, None);
+
+    let cam = Camera {
+        eye: [0.0, -3.0, 0.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        width: 160,
+        height: 160,
+        ortho_height: Some(2.4),
+        fov_y_degrees: None,
+    };
+
+    let build_quad = |v_max: f32, sampler: [u16; 4]| {
+        let mut mesh = PolyMesh::new();
+        mesh.verts = vec![
+            Vec3::new(-1.0, 0.0, -1.0),
+            Vec3::new(1.0, 0.0, -1.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(-1.0, 0.0, 1.0),
+        ];
+        let fi = mesh.add_face(vec![0, 1, 2, 3], 0, None);
+        // Sculta V-up UVs: bottom edge (z = -1) has v = 0, top edge (z = +1) has v = v_max.
+        mesh.faces[fi].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, v_max], [0.0, v_max]];
+        let mid = mesh.add_material(Material {
+            color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 0.9,
+            double_sided: true,
+            base_color_tex: Some(Texture {
+                name: "v_stripe".into(),
+                mime: "image/png",
+                data: Arc::from(stripe_png.clone()),
+                sampler,
+            }),
+            ..Default::default()
+        });
+        mesh.faces[fi].mat_id = mid;
+        mesh
+    };
+
+    let assert_top_red_bottom_blue = |mesh: &PolyMesh, label: &str| {
+        let img = decode_png(
+            &render_camera_png_bytes_with_quality(mesh, &cam, RenderQuality::Studio)
+                .expect("render vertical stripe quad"),
+        )
+        .expect("decode vertical stripe quad");
+        // In the rendered image (y = 0 at top), the quad spans roughly y = 13..147.
+        // Top half (y = 48, z > 0, v > 0.5) must be red; bottom half (y = 112, z < 0, v < 0.5) blue.
+        let top_i = (48 * img.width + 80) * 4;
+        let bot_i = (112 * img.width + 80) * 4;
+        assert!(
+            i32::from(img.rgba[top_i]) > i32::from(img.rgba[top_i + 2]) + 80,
+            "{label}: expected top half red (V-up top -> PNG top), got {:?}",
+            &img.rgba[top_i..top_i + 4]
+        );
+        assert!(
+            i32::from(img.rgba[bot_i + 2]) > i32::from(img.rgba[bot_i]) + 80,
+            "{label}: expected bottom half blue (V-up bottom -> PNG bottom), got {:?}",
+            &img.rgba[bot_i..bot_i + 4]
+        );
+    };
+
+    // 1. Both NEAREST + CLAMP_TO_EDGE and LINEAR + REPEAT preserve top-red / bottom-blue.
+    let nearest_quad = build_quad(1.0, [9728, 9728, 33071, 33071]);
+    assert_top_red_bottom_blue(&nearest_quad, "nearest+clamp");
+
+    let linear_quad = build_quad(1.0, [9729, 9729, 10497, 10497]);
+    assert_top_red_bottom_blue(&linear_quad, "linear+repeat");
+
+    // 2. GLB export -> GLB import round-trip stays consistent with Studio sampling.
+    let glb = sculta_core::export::write_glb_bytes(&nearest_quad, true).expect("export glb");
+    let imported = sculta_core::import::read_glb_bytes(&glb).expect("import glb");
+    assert_top_red_bottom_blue(&imported, "glb-roundtrip");
+
+    // 3. Vertical REPEAT wrap over v in [0, 2] yields 4 alternating bands top->bottom: red, blue, red, blue.
+    let repeat_quad = build_quad(2.0, [9728, 9728, 10497, 10497]);
+    let rep_img = decode_png(
+        &render_camera_png_bytes_with_quality(&repeat_quad, &cam, RenderQuality::Studio)
+            .expect("render vertical repeat"),
+    )
+    .expect("decode vertical repeat");
+    // Quad spans ~133px vertically (y = 14..146); 4 bands of ~33px centered at y = 30, 63, 97, 130.
+    for (y, expect_red, band) in [
+        (30usize, true, "top red band (v~1.75)"),
+        (63usize, false, "upper-mid blue band (v~1.25)"),
+        (97usize, true, "lower-mid red band (v~0.75)"),
+        (130usize, false, "bottom blue band (v~0.25)"),
+    ] {
+        let idx = (y * rep_img.width + 80) * 4;
+        let r = i32::from(rep_img.rgba[idx]);
+        let b = i32::from(rep_img.rgba[idx + 2]);
+        if expect_red {
+            assert!(
+                r > b + 60,
+                "{band}: expected red at y={y}, got {:?}",
+                &rep_img.rgba[idx..idx + 4]
+            );
+        } else {
+            assert!(
+                b > r + 60,
+                "{band}: expected blue at y={y}, got {:?}",
+                &rep_img.rgba[idx..idx + 4]
+            );
+        }
+    }
+
+    // 4. Non-finite UVs (NaN / +Inf / -Inf) must stay safely clamped without panicking.
+    let mut non_finite_quad = build_quad(1.0, [9729, 9729, 33071, 33071]);
+    non_finite_quad.faces[0].uvs = vec![
+        [f32::NAN, f32::NAN],
+        [f32::INFINITY, f32::NEG_INFINITY],
+        [f32::NEG_INFINITY, f32::INFINITY],
+        [0.5, f32::NAN],
+    ];
+    let nf_png = render_camera_png_bytes_with_quality(&non_finite_quad, &cam, RenderQuality::Studio)
+        .expect("render non-finite UVs");
+    let nf_img = decode_png(&nf_png).expect("decode non-finite UV render");
+    assert_eq!((nf_img.width, nf_img.height), (160, 160));
+}

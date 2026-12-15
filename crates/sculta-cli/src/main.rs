@@ -30,7 +30,10 @@ const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|to
 
 fn command_usage(cmd: &str) -> Option<String> {
     let options = match cmd {
-        "eval" | "lint" => format!(
+        "eval" => format!(
+            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] [[--size PX] [--view quad|front|back|right|left|top|iso] | --camera FILE] [--quality fast|studio] [file|-]"
+        ),
+        "lint" => format!(
             "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {PREVIEW_OPTIONS} [file|-]"
         ),
         "render" => format!(
@@ -338,6 +341,7 @@ fn main() {
         other => unknown_command(other),
     }
 
+    let is_eval_cmd = args[0] == "eval";
     let is_lint_cmd = args[0] == "lint";
     let is_render_cmd = args[0] == "render";
     let is_draw_cmd = args[0] == "draw";
@@ -435,7 +439,7 @@ fn main() {
                 draw_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--camera" if is_render_cmd => {
+            "--camera" if is_eval_cmd || is_render_cmd => {
                 camera_path = Some(PathBuf::from(option_value(&args, i).unwrap_or_else(|| {
                     eprintln!("ERR: --camera requires a JSON file");
                     process::exit(2)
