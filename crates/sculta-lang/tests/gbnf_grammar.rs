@@ -539,3 +539,35 @@ fn grammar_and_parser_agree_on_comments_strings_and_comprehensions() {
             .is_some());
     }
 }
+
+#[test]
+fn grammar_accepts_resource_calls_the_parser_runs() {
+    use sculta_core::Scene;
+    use sculta_lang::{eval_script, Dialect};
+
+    const PNG_1X1: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8,
+        2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192,
+        0, 0, 3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let grammar = Grammar::parse(SPEC_PIPE_GBNF).expect("Sculta-Pipe grammar");
+    for script in [
+        "t = text3d(\"Hi!\", height=1, depth=0.2, style=\"vector\", curve_tol=0.01)",
+        "t = text3d(\"AB\", 0.5, 0.1, style='pixel')",
+        "s = import_svg(\"logo.svg\", depth=2, width=40, center=true)",
+        "s = load(\"logo.svg\", 0.5, scale=0.1, center=false, at=(1, 2, 0))",
+        "c = box(1,1,1)\n  | mat(\"skin\", texture=\"albedo.png\", emissive_texture=\"albedo.png\")\n  | unwrap()",
+    ] {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        s.allow_fs_import = false;
+        s.insert_asset("logo.svg", br#"<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#.to_vec());
+        s.insert_asset("albedo.png", PNG_1X1.to_vec());
+        eval_script(&mut s, Dialect::Pipe, script).unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        assert_eq!(
+            stop_point(&grammar, script).expect("match script"),
+            None,
+            "parser accepted but grammar refused {script:?}"
+        );
+    }
+}

@@ -175,13 +175,13 @@ name = expr | op (multi-line |; _tmp local; del("name"); def f(a=1)=expr (persis
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz)):
 box(sx,sy,sz) cyl(r,h,segs=32,axis=z) [6:k*60deg] cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) icosphere(r,subdiv=1) torus(R,r,segs=32,rings=) pipe(ro,ri,h)
 revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) loft([(z,[(x,y),...]),...],t=0) sheet([[(x,y,z),...],...],t=0.02,closed=false) gear(z,m=,h=,bore=)
-arc_tube(center=,rx=,rz=,start=-90,end=90,r=) tube([(x,y,z),...],r=) thread(r0,r1,pitch,turns) text3d("T",height=,depth=)
+arc_tube(center=,rx=,rz=,start=-90,end=90,r=) tube([(x,y,z),...],r=) thread(r0,r1,pitch,turns) text3d("T",height=,depth=,style="pixel",font="a.ttf")
 Ops (| or op(m,...); add/cut take at=):
 add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=z) shell(t,open_top=true) subsurf(levels=1,crease=false)
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(a,b)|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
-mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst,decal_anchor)"#;
+mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false,texture=) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load,load_scene,import_svg) scene(group,inst,decal_anchor)"#;
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -200,7 +200,8 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "bisect" => Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"),
         "load_scene" => Some("load_scene(\"path.glb\", yup=, frames=)"),
         "load_solid" => Some("load_solid(\"path.glb\", yup=)"),
-        "load" | "import" => Some("load(\"path.glb|obj|stl\", yup=)"),
+        "load" | "import" => Some("load(\"path.glb|obj|stl|svg\", yup=, depth=)"),
+        "import_svg" => Some("import_svg(\"path.svg\", depth=1, scale=, width=, height=, center=true)"),
         "group" => Some("group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"])"),
         "inst" | "instance" => Some("inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=)"),
         _ => None,
@@ -237,7 +238,12 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
             "Sculta-Pipe // Remesh, Bisect & Import:\n\
              - `remesh(voxel_size=0.0)` — Surface Nets voxel remesh (0 = auto diag/28; heals dirty/multi-shell meshes to watertight)\n\
              - `bisect(normal=(0,0,1), offset=0.0, clear_inner=false)` — plane cut with a planar cap unless an existing opening survives\n\
-             - `load(\"path.glb|obj|stl\")` — import external 3D asset (or uploaded key in sculta-server)\n\
+             - `load(\"path.glb|obj|stl\", yup=)` — import external 3D asset (or uploaded key in sculta-server)\n\
+             - `load_scene(\"path.glb\", yup=, frames=false)` — place every GLB node as its own named part (`frames=true` keeps rigid parent frames); `load_solid(\"path.glb\")` unions them into one part\n\
+             - `import_svg(\"path.svg\", depth=1, scale=, width=, height=, center=true)` (or `load(\"x.svg\", depth=)`) — extrude filled SVG paths/shapes at Z=0..depth; 1 SVG px = 1 unit; width=/height= fit the outline\n\
+             - `text3d(\"Hi\", height=, depth=, style=\"vector\"|\"pixel\", font=\"path.ttf\", curve_tol=)` — default `vector` = case-sensitive printable ASCII; `font=` reads a TrueType .ttf (any glyph it maps); `pixel` = legacy 5x7 block font\n\
+             - `mat(\"m\", texture=\"albedo.png\", emissive=(1,1,1), emissive_texture=\"glow.png\") | unwrap()` — bind 8-bit PNGs (<=4096 px) as glTF base-color/emissive textures; UVs from `unwrap()` are required, and `emissive=` scales the emissive texture (default black); identical images are shared, 64 MiB per scene\n\
+             - Files: an uploaded/attached asset with the same key is used first. Disk reads: CLI `sculta eval` honours `--no-fs` and `--fs-root`/`--allow-import-dir DIR`; `sculta-mcp` limits them to `--root DIR`/`SCULTA_MCP_ROOT`. Regular files only (fonts/textures 16 MiB, SVG 8 MiB max)\n\
              - `features(part)` — compile & cache compact CAD facts (planes, bores/bosses, symmetry, wall thickness)"
         ),
         "scene" => Ok(
@@ -507,7 +513,7 @@ mod tests {
 
         let e_load = eval_script(&mut s, Dialect::Pipe, "a = load()").unwrap_err();
         assert!(
-            e_load.contains("(usage: load(\"path.glb|obj|stl\", yup=))"),
+            e_load.contains("(usage: load(\"path.glb|obj|stl|svg\", yup=, depth=))"),
             "{e_load}"
         );
     }
