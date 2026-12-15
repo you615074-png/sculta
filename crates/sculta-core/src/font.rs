@@ -62,20 +62,111 @@ impl<'a> Bytes<'a> {
     fn fixed(&mut self) -> Result<f64, String> {
         Ok(f64::from(self.i16()?) / 16384.)
     }
+}
 
-    fn table(self, key: &[u8; 4]) -> Result<Self, String> {
-        let count = self.word(4)? as usize;
-        for i in 0..count {
-            let record = self.slice(12 + i * 16, 16)?;
+const MAX_TTC_FONTS: usize = 1024;
+
+struct Sfnt<'a> {
+    file: Bytes<'a>,
+    dir: Bytes<'a>,
+    num_tables: usize,
+}
+
+impl<'a> Sfnt<'a> {
+    fn open(data: &'a [u8], font_index: usize) -> Result<Self, String> {
+        let file = Bytes(data);
+        let magic = data
+            .get(..4)
+            .ok_or_else(|| "expected a TrueType .ttf or .ttc font".to_string())?;
+        let dir_offset = match magic {
+            b"\0\x01\0\0" | b"true" => {
+                if font_index != 0 {
+                    return Err(format!(
+                        "standalone TrueType .ttf only has font index 0 (got {font_index})"
+                    ));
+                }
+                0
+            }
+            b"ttcf" => {
+                let major = file.word(4)?;
+                let minor = file.word(6)?;
+                let dsig_tail = match (major, minor) {
+                    (1, 0) => 0usize,
+                    (2, 0) => 12usize,
+                    _ => return Err(format!("TTC unsupported version {major}.{minor}")),
+                };
+                let num_fonts = file.long(8)?;
+                if num_fonts == 0 || num_fonts > MAX_TTC_FONTS {
+                    return Err("TTC invalid font count".into());
+                }
+                let offsets_len = num_fonts
+                    .checked_mul(4)
+                    .ok_or("TTC offset table overflow")?;
+                let offsets_end = 12usize
+                    .checked_add(offsets_len)
+                    .ok_or("TTC offset table overflow")?;
+                let header_len = offsets_end
+                    .checked_add(dsig_tail)
+                    .ok_or("TTC header overflow")?;
+                // Ensure the full TTC header and offset table fit within the file.
+                file.slice(0, header_len)?;
+                if font_index >= num_fonts {
+                    return Err(format!(
+                        "TTC font index {font_index} out of range (collection has {num_fonts} fonts)"
+                    ));
+                }
+                let entry_offset = 12usize
+                    .checked_add(
+                        font_index
+                            .checked_mul(4)
+                            .ok_or("TTC font index overflow")?,
+                    )
+                    .ok_or("TTC font index overflow")?;
+                let offset = file.long(entry_offset)?;
+                if offset < header_len {
+                    return Err("TTC invalid font directory offset".into());
+                }
+                let sfnt_tag = file.slice(offset, 4)?.0;
+                if !matches!(sfnt_tag, b"\0\x01\0\0" | b"true") {
+                    return Err("TTC member is not a TrueType (glyf) font".into());
+                }
+                offset
+            }
+            _ => return Err("expected a TrueType .ttf or .ttc font".into()),
+        };
+
+        let header = file.slice(dir_offset, 12)?;
+        let num_tables = header.word(4)? as usize;
+        if num_tables == 0 {
+            return Err("TTF empty table directory".into());
+        }
+        let records_len = num_tables
+            .checked_mul(16)
+            .ok_or("TTF table directory overflow")?;
+        let dir_len = 12usize
+            .checked_add(records_len)
+            .ok_or("TTF table directory overflow")?;
+        let dir = file.slice(dir_offset, dir_len)?;
+        Ok(Self {
+            file,
+            dir,
+            num_tables,
+        })
+    }
+
+    fn table(&self, key: &[u8; 4]) -> Result<Bytes<'a>, String> {
+        for i in 0..self.num_tables {
+            let record = self.dir.slice(12 + i * 16, 16)?;
             if record.0.starts_with(key) {
-                return self.slice(record.long(8)?, record.long(12)?);
+                return self.file.slice(record.long(8)?, record.long(12)?);
             }
         }
         Err(format!("TTF missing {}", String::from_utf8_lossy(key)))
     }
 }
 
-/// A standalone TrueType (glyf) font. The input bytes are borrowed for the font's lifetime.
+/// A TrueType (glyf) font loaded from a `.ttf` file or `.ttc` collection.
+/// The input bytes are borrowed for the font's lifetime.
 #[derive(Debug)]
 pub struct TrueTypeFont<'a> {
     glyf: Bytes<'a>,
@@ -105,33 +196,37 @@ struct GlyphBudget {
 }
 
 impl<'a> TrueTypeFont<'a> {
-    /// Read the directory, horizontal metrics, locations and Unicode mapping tables.
+    /// Read the directory, horizontal metrics, locations and Unicode mapping tables from a
+    /// TrueType `.ttf` or TrueType Collection `.ttc` (face index 0).
     /// Outlines are decoded lazily and never execute font instructions.
     pub fn from_bytes(data: &'a [u8]) -> Result<Self, String> {
-        let bytes = Bytes(data);
-        if !matches!(data.get(..4), Some(b"\0\x01\0\0" | b"true")) {
-            return Err("expected a standalone TrueType .ttf font".into());
-        }
-        let head = bytes.table(b"head")?;
+        Self::from_bytes_index(data, 0)
+    }
+
+    /// Like [`Self::from_bytes`], selecting `font_index` from a `.ttc` TrueType Collection
+    /// (must be `0` for a standalone `.ttf`).
+    pub fn from_bytes_index(data: &'a [u8], font_index: usize) -> Result<Self, String> {
+        let sfnt = Sfnt::open(data, font_index)?;
+        let head = sfnt.table(b"head")?;
         let units_per_em = head.word(18)?;
         let long_offsets = match head.word(50)? {
             0 => false,
             1 => true,
             _ => return Err("TTF invalid loca format".into()),
         };
-        let num_glyphs = bytes.table(b"maxp")?.word(4)? as usize;
-        let num_metrics = bytes.table(b"hhea")?.word(34)? as usize;
+        let num_glyphs = sfnt.table(b"maxp")?.word(4)? as usize;
+        let num_metrics = sfnt.table(b"hhea")?.word(34)? as usize;
         if !(16..=16384).contains(&units_per_em) || !(1..=num_glyphs).contains(&num_metrics) {
             return Err("TTF invalid em or glyph metrics".into());
         }
-        let hmtx = bytes
+        let hmtx = sfnt
             .table(b"hmtx")?
             .slice(0, 2 * (num_metrics + num_glyphs))?;
-        let loca = bytes
+        let loca = sfnt
             .table(b"loca")?
             .slice(0, (num_glyphs + 1) * if long_offsets { 4 } else { 2 })?;
-        let glyf = bytes.table(b"glyf")?;
-        let cmap = bytes.table(b"cmap")?;
+        let glyf = sfnt.table(b"glyf")?;
+        let cmap = sfnt.table(b"cmap")?;
         let (mut bmp, mut unicode) = (None, None);
         for i in 0..cmap.word(2)? as usize {
             let record = cmap.slice(4 + 8 * i, 8)?;

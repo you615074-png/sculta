@@ -1060,6 +1060,7 @@ pub(crate) fn write_named_glb_bytes(
     };
 
     let yup_flag = if yup { "true" } else { "false" };
+    let unit_sym = unit.symbol();
     let name_json = serde_json::json!(name);
     let mpu = unit.meters_per_unit();
     let anchors = mesh.decal_anchors();
@@ -1086,16 +1087,8 @@ pub(crate) fn write_named_glb_bytes(
         )
     };
     let mut json_bytes = format!(
-        r#"{{"asset":{{"version":"2.0","generator":"sculta-core 0.4","extras":{{"sculta_yup":{}{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":{name_json}{}}}],"meshes":[{{"name":{name_json},"primitives":[{}]}}]{}{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
-        yup_flag,
-        asset_decals_json,
-        node_extras_json,
-        prims_json,
-        mats_json,
-        exts_json,
+        r#"{{"asset":{{"version":"2.0","generator":"sculta-core 0.4","extras":{{"sculta_yup":{yup_flag},"sculta_unit":"{unit_sym}"{asset_decals_json}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":{name_json}{node_extras_json}}}],"meshes":[{{"name":{name_json},"primitives":[{prims_json}]}}]{mats_json}{exts_json},"buffers":[{{"byteLength":{}}}],"bufferViews":[{bviews_json}],"accessors":[{accs_json}]}}"#,
         bin.len(),
-        bviews_json,
-        accs_json,
     )
     .into_bytes();
     while json_bytes.len() % 4 != 0 {
@@ -1524,6 +1517,59 @@ pub(crate) fn write_grouped_scene_glb(
         proto_strategies[pi] = choose_scene_pack_strategy(&feats);
     }
 
+    // When no explicit group frames are active, merge a unique identity-TRS mesh node whose
+    // hierarchy path matches a parent group path (e.g. `Helmet` at root + `Visor` in `group("Helmet")`)
+    // directly onto that glTF node so downstream tools (Blender, Three.js) see one `MESH` parent
+    // instead of a split `EMPTY Helmet` + `MESH Helmet.001`.
+    let normalize_group_path = |group: Option<&str>| -> String {
+        let mut out = String::new();
+        if let Some(g) = group {
+            for seg in g.split('/').map(str::trim).filter(|s| !s.is_empty()) {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(seg);
+            }
+        }
+        out
+    };
+    let instance_full_path = |group: Option<&str>, name: &str| -> Option<String> {
+        let seg = name.trim();
+        if seg.is_empty() || seg.contains('/') {
+            return None;
+        }
+        let prefix = normalize_group_path(group);
+        if prefix.is_empty() {
+            Some(seg.to_owned())
+        } else {
+            Some(format!("{prefix}/{seg}"))
+        }
+    };
+    let mut needed_group_paths: BTreeSet<String> = BTreeSet::new();
+    let mut standalone_path_counts: HashMap<String, usize> = HashMap::new();
+    if frames.is_empty() {
+        for inst in &instances {
+            if let Some(g) = inst.group {
+                let mut cur = String::new();
+                for seg in g.split('/').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(seg);
+                    needed_group_paths.insert(cur.clone());
+                }
+            }
+            if matches!(
+                proto_strategies[inst.proto_idx],
+                ScenePackStrategy::Standalone | ScenePackStrategy::DataInstance
+            ) {
+                if let Some(path) = instance_full_path(inst.group, inst.name) {
+                    *standalone_path_counts.entry(path).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
     let mut emitted_gpu_proto = vec![false; prototypes.len()];
     for inst in &instances {
         let Some(mesh_idx) = proto_to_gltf_mesh[inst.proto_idx] else {
@@ -1533,6 +1579,32 @@ pub(crate) fn write_grouped_scene_glb(
         match strat {
             ScenePackStrategy::Standalone | ScenePackStrategy::DataInstance => {
                 let gtrs = local_trs(inst);
+                let merge_path = if frames.is_empty()
+                    && !gtrs.has_translation()
+                    && !gtrs.has_rotation()
+                    && !gtrs.has_scale()
+                {
+                    instance_full_path(inst.group, inst.name).filter(|p| {
+                        needed_group_paths.contains(p)
+                            && standalone_path_counts.get(p) == Some(&1)
+                    })
+                } else {
+                    None
+                };
+                if let Some(path) = merge_path {
+                    if let Some(gid) = ensure_group(
+                        &path,
+                        &mut gltf_nodes,
+                        &mut root_node_indices,
+                        &mut group_node_map,
+                        &mut group_children,
+                    ) {
+                        if gltf_nodes[gid].get("mesh").is_none() {
+                            gltf_nodes[gid]["mesh"] = serde_json::json!(mesh_idx);
+                            continue;
+                        }
+                    }
+                }
                 push_child_node(
                     emit_trs_node(inst.name, mesh_idx, gtrs),
                     inst.group,
@@ -1687,7 +1759,11 @@ pub(crate) fn write_grouped_scene_glb(
     }
 
     let mut root = serde_json::json!({
-        "asset": {"version": "2.0", "generator": "sculta-core 0.4", "extras": {"sculta_yup": opts.yup}},
+        "asset": {
+            "version": "2.0",
+            "generator": "sculta-core 0.4",
+            "extras": {"sculta_yup": opts.yup, "sculta_unit": unit.symbol()}
+        },
         "scene": 0,
         "scenes": [{"nodes": root_node_indices}],
         "nodes": gltf_nodes,
@@ -2866,12 +2942,139 @@ pub fn export_mesh_bytes_with_unit(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn blender_unit_settings(unit: Unit) -> (&'static str, &'static str, &'static str) {
+    match unit {
+        Unit::Micrometer => ("METRIC", "MICROMETERS", "1e-6"),
+        Unit::Millimeter => ("METRIC", "MILLIMETERS", "0.001"),
+        Unit::Centimeter => ("METRIC", "CENTIMETERS", "0.01"),
+        Unit::Meter => ("METRIC", "METERS", "1.0"),
+        Unit::Inch => ("IMPERIAL", "INCHES", "0.0254"),
+        Unit::Foot => ("IMPERIAL", "FEET", "0.3048"),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn detect_glb_unit(glb_bytes: &[u8]) -> Unit {
+    if glb_bytes.len() < 20 || &glb_bytes[0..4] != b"glTF" || &glb_bytes[16..20] != b"JSON" {
+        return Unit::Meter;
+    }
+    let json_len = u32::from_le_bytes([glb_bytes[12], glb_bytes[13], glb_bytes[14], glb_bytes[15]]) as usize;
+    let Some(json_end) = 20usize.checked_add(json_len).filter(|&end| end <= glb_bytes.len()) else {
+        return Unit::Meter;
+    };
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&glb_bytes[20..json_end]) else {
+        return Unit::Meter;
+    };
+    root.get("asset")
+        .and_then(|a| a.get("extras"))
+        .and_then(|e| e.get("sculta_unit"))
+        .and_then(|u| u.as_str())
+        .and_then(|s| Unit::parse(s).ok())
+        .unwrap_or(Unit::Meter)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_blend_bridge_script(unit: Unit) -> String {
+    let (system, length_unit, scale_length) = blender_unit_settings(unit);
+    // File paths are passed via argv after `--` (never interpolated into Python source).
+    // Only static enum/numeric literals for Blender `unit_settings` are substituted here.
+    let mut script = format!(
+        "import sys, bpy\n\
+from mathutils import Matrix\n\
+args = sys.argv[sys.argv.index('--') + 1:]\n\
+glb_path, out_path = args[0], args[1]\n\
+bpy.ops.wm.read_factory_settings(use_empty=True)\n\
+u = bpy.context.scene.unit_settings\n\
+u.system = '{system}'\n\
+u.length_unit = '{length_unit}'\n\
+u.scale_length = {scale_length}\n\
+bpy.ops.import_scene.gltf(filepath=glb_path)\n"
+    );
+    script.push_str(
+        r#"def _same_stem(a, b):
+    if a == b:
+        return True
+    for base, dup in ((a, b), (b, a)):
+        if dup.startswith(base + '.'):
+            suf = dup[len(base) + 1:]
+            if len(suf) == 3 and suf.isdigit():
+                return True
+    return False
+
+bpy.context.view_layer.update()
+changed = True
+while changed:
+    changed = False
+    for empty in list(bpy.data.objects):
+        if empty.type != 'EMPTY':
+            continue
+        child_m = [c for c in empty.children if c.type == 'MESH' and _same_stem(empty.name, c.name)]
+        sib_m = [
+            o for o in bpy.data.objects
+            if o is not empty and o.type == 'MESH' and o.parent == empty.parent and _same_stem(empty.name, o.name)
+        ]
+        target = None
+        if len(child_m) == 1 and not sib_m:
+            target = child_m[0]
+        elif len(sib_m) == 1 and not child_m and empty.children:
+            target = sib_m[0]
+        if target is None:
+            continue
+        wm = target.matrix_world.copy()
+        if abs(wm.determinant()) <= 1e-12:
+            continue
+        ep = empty.parent
+        wp_inv = None
+        if target.parent == empty and ep is not None:
+            wp = ep.matrix_world.copy()
+            if abs(wp.determinant()) <= 1e-12:
+                continue
+            wp_inv = wp.inverted()
+        others = [(c, c.matrix_world.copy()) for c in empty.children if c is not target]
+        clean_name = empty.name if len(empty.name) <= len(target.name) else target.name
+        if target.parent == empty:
+            target.parent = ep
+            target.matrix_parent_inverse = Matrix.Identity(4)
+            target.matrix_basis = wp_inv @ wm if wp_inv is not None else wm
+        wm_inv = wm.inverted()
+        for c, wc in others:
+            c.parent = target
+            c.matrix_parent_inverse = Matrix.Identity(4)
+            c.matrix_basis = wm_inv @ wc
+        bpy.data.objects.remove(empty, do_unlink=True)
+        if target.name != clean_name and clean_name not in bpy.data.objects:
+            target.name = clean_name
+        bpy.context.view_layer.update()
+        changed = True
+
+bpy.ops.wm.save_as_mainfile(filepath=out_path)
+"#,
+    );
+    script
+}
+
 /// Convert glTF 2.0 binary (`.glb`) bytes into a native Blender `.blend` file via Blender CLI.
+///
+/// Automatically reads `asset.extras.sculta_unit` (defaulting to metres) so the resulting `.blend`
+/// file preserves Sculta's scene unit settings (`length_unit` and `scale_length`), and collapses
+/// redundant same-name `EMPTY` / `MESH` pairs while preserving world transforms.
 ///
 /// Locates Blender via `BLENDER_BIN`, then `blender` on `PATH`, and on macOS falls back to
 /// `/Applications/Blender.app/Contents/MacOS/Blender`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), String> {
+    let unit = detect_glb_unit(glb_bytes);
+    write_blend_from_glb_bytes_with_unit(glb_bytes, out, unit)
+}
+
+/// Like [`write_blend_from_glb_bytes`], explicitly specifying the Blender scene [`Unit`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_blend_from_glb_bytes_with_unit(
+    glb_bytes: &[u8],
+    out: &Path,
+    unit: Unit,
+) -> Result<(), String> {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2900,13 +3103,7 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
     std::fs::write(&tmp_glb, glb_bytes)
         .map_err(|e| format!("write temp glb {}: {e}", tmp_glb.display()))?;
 
-    let py = format!(
-        "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); \
-         bpy.ops.import_scene.gltf(filepath={:?}); \
-         bpy.ops.wm.save_as_mainfile(filepath={:?})",
-        tmp_glb.to_string_lossy(),
-        abs_out.to_string_lossy()
-    );
+    let py = build_blend_bridge_script(unit);
 
     let candidates: Vec<String> = match std::env::var("BLENDER_BIN") {
         Ok(v) if !v.trim().is_empty() => vec![v],
@@ -2943,7 +3140,10 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
                 "1",
                 "--python-expr",
                 &py,
+                "--",
             ])
+            .arg(&tmp_glb)
+            .arg(&abs_out)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -3032,7 +3232,7 @@ pub(crate) fn write_named_blend_with_unit(
     name: &str,
 ) -> Result<(), String> {
     let glb_bytes = write_named_glb_bytes(mesh, true, unit, name)?;
-    write_blend_from_glb_bytes(&glb_bytes, path)
+    write_blend_from_glb_bytes_with_unit(&glb_bytes, path, unit)
 }
 
 const MESH_FILE_FORMATS: &[&str] = &[
@@ -3093,5 +3293,224 @@ pub(crate) fn export_mesh_with_name(
         #[cfg(not(target_arch = "wasm32"))]
         "blend" => write_named_blend_with_unit(mesh, path, unit, name),
         _ => Err(unsupported_export_extension("export", &ext, MESH_FILE_FORMATS)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
+    use crate::primitives::make_box;
+    use std::sync::Arc;
+
+    fn parse_glb_json(glb: &[u8]) -> serde_json::Value {
+        let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        serde_json::from_slice(&glb[20..20 + len]).unwrap()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blend_bridge_detects_glb_unit_and_emits_safe_unit_settings() {
+        let mesh = make_box(10.0, 10.0, 10.0, 1);
+        let arc = Arc::new(mesh.clone());
+        for (unit, sys, lu, scale) in [
+            (Unit::Micrometer, "METRIC", "MICROMETERS", "1e-6"),
+            (Unit::Millimeter, "METRIC", "MILLIMETERS", "0.001"),
+            (Unit::Centimeter, "METRIC", "CENTIMETERS", "0.01"),
+            (Unit::Meter, "METRIC", "METERS", "1.0"),
+            (Unit::Inch, "IMPERIAL", "INCHES", "0.0254"),
+            (Unit::Foot, "IMPERIAL", "FEET", "0.3048"),
+        ] {
+            let single_glb = write_glb_bytes_with_unit(&mesh, true, unit).expect("single glb");
+            assert_eq!(detect_glb_unit(&single_glb), unit);
+
+            let scene_glb = write_scene_glb_bytes_with_unit(&[("part", &arc, [0.0; 3])], true, unit)
+                .expect("scene glb");
+            assert_eq!(detect_glb_unit(&scene_glb), unit);
+
+            let script = build_blend_bridge_script(unit);
+            assert!(script.contains(&format!("u.system = '{sys}'")));
+            assert!(script.contains(&format!("u.length_unit = '{lu}'")));
+            assert!(script.contains(&format!("u.scale_length = {scale}")));
+            // Unit settings must be applied before importing glTF so Blender scales metres into model units.
+            let set_pos = script.find("u.scale_length").unwrap();
+            let imp_pos = script.find("import_scene.gltf").unwrap();
+            assert!(set_pos < imp_pos);
+            // Paths are forwarded via argv after `--`, never interpolated into script text.
+            assert!(script.contains("sys.argv.index('--')"));
+        }
+        // Truncated or non-GLB bytes safely default to Unit::Meter.
+        assert_eq!(detect_glb_unit(&[]), Unit::Meter);
+        assert_eq!(detect_glb_unit(b"not a glb"), Unit::Meter);
+    }
+
+    #[test]
+    fn scene_glb_merges_same_name_parent_mesh_and_group_node() {
+        let helmet = Arc::new(make_box(2.0, 2.0, 2.0, 1));
+        let visor = Arc::new(make_box(1.0, 0.5, 0.5, 2));
+        let nodes = [
+            SceneExportNode {
+                name: "Helmet",
+                group: None,
+                mesh: &helmet,
+                trs: Trs::IDENTITY,
+            },
+            SceneExportNode {
+                name: "Visor",
+                group: Some("Helmet"),
+                mesh: &visor,
+                trs: Trs::IDENTITY,
+            },
+        ];
+        let glb = write_scene_glb_bytes_with_options(&nodes, Unit::Millimeter, GlbSceneOptions::default())
+            .expect("grouped glb");
+        let doc = parse_glb_json(&glb);
+        let gltf_nodes = doc["nodes"].as_array().unwrap();
+        // Exactly 2 nodes: Helmet (with both mesh + children) and Visor. No split EMPTY Helmet.
+        assert_eq!(gltf_nodes.len(), 2, "unexpected nodes: {gltf_nodes:?}");
+        let helmet_node = gltf_nodes.iter().find(|n| n["name"] == "Helmet").unwrap();
+        assert!(helmet_node.get("mesh").is_some(), "Helmet must carry its mesh");
+        assert_eq!(helmet_node["children"].as_array().unwrap().len(), 1);
+        let child_idx = helmet_node["children"][0].as_u64().unwrap() as usize;
+        assert_eq!(gltf_nodes[child_idx]["name"], "Visor");
+
+        // Roundtrip through Sculta's GLB importer keeps both parts and their groups.
+        let imported = crate::import::read_glb_parts_with_groups(&glb, None).expect("reimport");
+        assert_eq!(imported.len(), 2);
+        let h = imported.iter().find(|(n, _, _)| n == "Helmet").unwrap();
+        let v = imported.iter().find(|(n, _, _)| n == "Visor").unwrap();
+        assert_eq!(h.1, "");
+        assert_eq!(v.1, "Helmet");
+
+        // Nested case: Armor/Helmet (MESH) -> Visor (MESH).
+        let nested_nodes = [
+            SceneExportNode {
+                name: "Helmet",
+                group: Some("Armor"),
+                mesh: &helmet,
+                trs: Trs::IDENTITY,
+            },
+            SceneExportNode {
+                name: "Visor",
+                group: Some("Armor/Helmet"),
+                mesh: &visor,
+                trs: Trs::IDENTITY,
+            },
+        ];
+        let nested_glb = write_scene_glb_bytes_with_options(
+            &nested_nodes,
+            Unit::Meter,
+            GlbSceneOptions::default(),
+        )
+        .expect("nested glb");
+        let nested_doc = parse_glb_json(&nested_glb);
+        let n_nodes = nested_doc["nodes"].as_array().unwrap();
+        assert_eq!(n_nodes.len(), 3, "Armor + Helmet(mesh+parent) + Visor: {n_nodes:?}");
+        let nh = n_nodes.iter().find(|n| n["name"] == "Helmet").unwrap();
+        assert!(nh.get("mesh").is_some() && nh.get("children").is_some());
+
+        // When explicit frames are present, keep parent group mesh-free for `frames=true` compatibility.
+        let mut frames = std::collections::BTreeMap::new();
+        frames.insert("Helmet", Trs::IDENTITY);
+        let framed_glb = write_grouped_scene_glb(
+            &nodes,
+            Unit::Meter,
+            GlbSceneOptions::default(),
+            &frames,
+        )
+        .expect("framed glb");
+        let framed_doc = parse_glb_json(&framed_glb);
+        assert_eq!(framed_doc["nodes"].as_array().unwrap().len(), 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blend_bridge_end_to_end_units_and_hierarchy_when_blender_available() {
+        let blender = std::env::var("BLENDER_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                #[cfg(target_os = "macos")]
+                {
+                    let mac = "/Applications/Blender.app/Contents/MacOS/Blender";
+                    if Path::new(mac).is_file() {
+                        return Some(mac.to_string());
+                    }
+                }
+                None
+            });
+        let Some(blender_bin) = blender else {
+            return;
+        };
+
+        let helmet = Arc::new(make_box(10.0, 10.0, 10.0, 1));
+        let mut visor_mesh = make_box(6.0, 2.0, 2.0, 2);
+        visor_mesh.translate(Vec3::new(0.0, 5.0, 2.0));
+        let visor = Arc::new(visor_mesh);
+
+        // Pattern 2: Helmet placed inside a group of the same name (`Helmet` -> `Helmet` + `Visor`).
+        let nodes = [
+            SceneExportNode {
+                name: "Helmet",
+                group: Some("Helmet"),
+                mesh: &helmet,
+                trs: Trs::IDENTITY,
+            },
+            SceneExportNode {
+                name: "Visor",
+                group: Some("Helmet"),
+                mesh: &visor,
+                trs: Trs::IDENTITY,
+            },
+        ];
+        let glb = write_scene_glb_bytes_with_options(
+            &nodes,
+            Unit::Millimeter,
+            GlbSceneOptions::default(),
+        )
+        .expect("mm grouped glb");
+        let out_blend = std::env::temp_dir().join(format!(
+            "sculta_fix3_blend_test_{}.blend",
+            std::process::id()
+        ));
+        write_blend_from_glb_bytes(&glb, &out_blend).expect("write blend");
+
+        let inspect_py = "import sys, bpy, json\n\
+            u = bpy.context.scene.unit_settings\n\
+            objs = sorted([(o.name, o.type, o.parent.name if o.parent else None, round(o.dimensions[0], 3)) for o in bpy.data.objects])\n\
+            print('SCULTA_JSON:' + json.dumps({'system': u.system, 'length_unit': u.length_unit, 'scale_length': round(u.scale_length, 6), 'objs': objs}))";
+        let output = std::process::Command::new(&blender_bin)
+            .args([
+                "--background",
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+            ])
+            .arg(&out_blend)
+            .args(["--python-expr", inspect_py])
+            .output()
+            .expect("inspect blend");
+        let _ = std::fs::remove_file(&out_blend);
+        assert!(
+            output.status.success(),
+            "Blender inspection failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("SCULTA_JSON:"))
+            .expect("SCULTA_JSON line");
+        let val: serde_json::Value = serde_json::from_str(line).expect("parse json");
+        assert_eq!(val["system"], "METRIC");
+        assert_eq!(val["length_unit"], "MILLIMETERS");
+        assert!((val["scale_length"].as_f64().unwrap() - 0.001).abs() < 1e-6);
+        assert_eq!(
+            val["objs"],
+            serde_json::json!([
+                ["Helmet", "MESH", null, 10.0],
+                ["Visor", "MESH", "Helmet", 6.0]
+            ])
+        );
     }
 }

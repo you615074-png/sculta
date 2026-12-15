@@ -373,6 +373,170 @@ fn truetype_truncation_corrupt_offsets_and_cycles() {
         .contains("cycle"));
 }
 
+/// Package one or more standalone TTF fixtures into a synthetic `.ttc` TrueType Collection
+/// (version 1.0 or 2.0) with table record offsets relocated relative to file start.
+fn ttc_fixture(major_version: u16, members: &[&[u8]]) -> Vec<u8> {
+    let dsig_tail = if major_version == 2 { 12usize } else { 0usize };
+    let header_len = 12 + members.len() * 4 + dsig_tail;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"ttcf");
+    out.extend_from_slice(&major_version.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(members.len() as u32).to_be_bytes());
+    let mut dir_offsets = Vec::with_capacity(members.len());
+    let mut cursor = header_len;
+    for m in members {
+        dir_offsets.push(cursor as u32);
+        cursor += m.len();
+    }
+    for off in &dir_offsets {
+        out.extend_from_slice(&off.to_be_bytes());
+    }
+    if major_version == 2 {
+        out.extend_from_slice(&[0u8; 12]);
+    }
+    assert_eq!(out.len(), header_len);
+    for (&base_off, &m) in dir_offsets.iter().zip(members) {
+        let mut relocated = m.to_vec();
+        let num_tables = u16::from_be_bytes([relocated[4], relocated[5]]) as usize;
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let old_off = u32::from_be_bytes([
+                relocated[rec + 8],
+                relocated[rec + 9],
+                relocated[rec + 10],
+                relocated[rec + 11],
+            ]);
+            let new_off = old_off + base_off;
+            relocated[rec + 8..rec + 12].copy_from_slice(&new_off.to_be_bytes());
+        }
+        out.extend_from_slice(&relocated);
+    }
+    out
+}
+
+#[test]
+fn truetype_collection_v1_v2_and_index_selection() {
+    let font0 = fixture(false, false);
+    let mut font1 = fixture(true, false);
+    // Distinguish face 1 by setting head.unitsPerEm = 2000.
+    let head_off = u32::from_be_bytes([font1[20], font1[21], font1[22], font1[23]]) as usize;
+    font1[head_off + 18..head_off + 20].copy_from_slice(&2000u16.to_be_bytes());
+
+    for major in [1u16, 2u16] {
+        let ttc = ttc_fixture(major, &[&font0, &font1]);
+        let f0 = TrueTypeFont::from_bytes(&ttc).expect("TTC face 0");
+        assert_eq!(f0.units_per_em(), 1000);
+        let f1 = TrueTypeFont::from_bytes_index(&ttc, 1).expect("TTC face 1");
+        assert_eq!(f1.units_per_em(), 2000);
+        assert!(TrueTypeFont::from_bytes_index(&ttc, 2).is_err());
+        assert!(TrueTypeFont::from_bytes_index(&ttc, usize::MAX).is_err());
+
+        for f in [&f0, &f1] {
+            let opts = TextOptions {
+                style: TextStyle::TrueType(f),
+                ..Default::default()
+            };
+            let mesh = make_text_3d_with_options("回\u{20000}", 1., 0.25, opts, 1)
+                .expect("extrude TTC CJK text");
+            let inv = solid(&mesh);
+            assert_eq!(inv.components, 4);
+        }
+    }
+
+    // Standalone .ttf rejects non-zero font_index.
+    assert!(TrueTypeFont::from_bytes_index(&font0, 1).is_err());
+}
+
+#[test]
+fn truetype_collection_malformed_and_truncated_rejected() {
+    let font0 = fixture(true, false);
+    let ttc = ttc_fixture(2, &[&font0]);
+
+    // Every prefix truncation of a valid v2 TTC must fail cleanly.
+    for n in 0..ttc.len() {
+        assert!(
+            TrueTypeFont::from_bytes(&ttc[..n]).is_err(),
+            "truncated TTC at {n}"
+        );
+    }
+
+    // numFonts = 0, > MAX_TTC_FONTS, and u32::MAX (overflow guard).
+    for bad_count in [0u32, 1025, 0x4000_0000, u32::MAX] {
+        let mut bad = ttc.clone();
+        bad[8..12].copy_from_slice(&bad_count.to_be_bytes());
+        assert!(
+            TrueTypeFont::from_bytes(&bad).is_err(),
+            "accepted bad numFonts={bad_count}"
+        );
+    }
+
+    // Unsupported TTC versions.
+    for (maj, min) in [(0u16, 0u16), (1, 1), (2, 1), (3, 0)] {
+        let mut bad = ttc.clone();
+        bad[4..6].copy_from_slice(&maj.to_be_bytes());
+        bad[6..8].copy_from_slice(&min.to_be_bytes());
+        assert!(
+            TrueTypeFont::from_bytes(&bad).is_err(),
+            "accepted bad version {maj}.{min}"
+        );
+    }
+
+    // Offset inside TTC header, at EOF, or u32::MAX.
+    for bad_off in [0u32, 8, 12, ttc.len() as u32, u32::MAX] {
+        let mut bad = ttc.clone();
+        bad[12..16].copy_from_slice(&bad_off.to_be_bytes());
+        assert!(
+            TrueTypeFont::from_bytes(&bad).is_err(),
+            "accepted bad dir offset {bad_off}"
+        );
+    }
+
+    // Non-TrueType member tag (CFF 'OTTO').
+    {
+        let mut bad = ttc.clone();
+        let dir_off = u32::from_be_bytes([bad[12], bad[13], bad[14], bad[15]]) as usize;
+        bad[dir_off..dir_off + 4].copy_from_slice(b"OTTO");
+        assert!(TrueTypeFont::from_bytes(&bad).is_err());
+    }
+
+    // Empty or truncated SFNT table directory inside TTC.
+    for bad_tables in [0u16, 500, u16::MAX] {
+        let mut bad = ttc.clone();
+        let dir_off = u32::from_be_bytes([bad[12], bad[13], bad[14], bad[15]]) as usize;
+        bad[dir_off + 4..dir_off + 6].copy_from_slice(&bad_tables.to_be_bytes());
+        assert!(
+            TrueTypeFont::from_bytes(&bad).is_err(),
+            "accepted bad numTables={bad_tables}"
+        );
+    }
+
+    // Corrupt table record offset inside TTC member.
+    {
+        let mut bad = ttc;
+        let dir_off = u32::from_be_bytes([bad[12], bad[13], bad[14], bad[15]]) as usize;
+        bad[dir_off + 20..dir_off + 24].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(TrueTypeFont::from_bytes(&bad).is_err());
+    }
+}
+
+#[test]
+fn truetype_collection_optional_macos_cjk_system_font() {
+    let path = std::path::Path::new("/System/Library/Fonts/STHeiti Medium.ttc");
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let font = TrueTypeFont::from_bytes(&bytes).expect("parse macOS STHeiti Medium.ttc");
+    assert!(font.glyph_index('中').is_ok());
+    let opts = TextOptions {
+        style: TextStyle::TrueType(&font),
+        ..Default::default()
+    };
+    let mesh = make_text_3d_with_options("中", 10.0, 2.0, opts, 1).expect("extrude CJK glyph");
+    let inv = solid(&mesh);
+    assert!(inv.volume > 0.0);
+}
+
 #[test]
 fn adaptive_curves_and_collinear_cleanup() {
     let coarse = CurveOptions {
