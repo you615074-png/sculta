@@ -679,21 +679,13 @@ fn main() {
                     }
                 }
             }
-            // Load and validate --camera once before writing or replacing any earlier output.
-            let has_png_output = out_paths
-                .iter()
-                .chain(render_path.iter())
-                .any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")));
-            let loaded_camera = if has_png_output {
-                match camera_path {
-                    Some(ref path) => match camera::load(path) {
-                        Ok(cam) => Some(cam),
-                        Err(e) => fail_output(format!("render failed: {e}")),
-                    },
-                    None => None,
-                }
-            } else {
-                None
+            // Load and validate --camera once before writing or replacing any output.
+            let loaded_camera = match camera_path {
+                Some(ref path) => match camera::load(path) {
+                    Ok(cam) => Some(cam),
+                    Err(e) => fail_output(format!("render failed: {e}")),
+                },
+                None => None,
             };
             for out in out_paths.iter().chain(render_path.iter()) {
                 if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {

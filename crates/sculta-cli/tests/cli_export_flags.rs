@@ -282,10 +282,13 @@ fn camera_file_limit_non_regular_malformed_and_extreme_projection_preserve_exist
 
     let script = "p = box(1, 1, 1)\n";
     let prev_glb = dir.join("prev.glb");
+    let prev_svg = dir.join("prev.svg");
     let prev_png = dir.join("prev.png");
     let glb_sentinel = b"PREVIOUS_GLB_CONTENT";
+    let svg_sentinel = b"<svg>PREVIOUS_SVG_CONTENT</svg>";
     let png_sentinel = b"PREVIOUS_PNG_CONTENT";
     std::fs::write(&prev_glb, glb_sentinel).expect("write glb sentinel");
+    std::fs::write(&prev_svg, svg_sentinel).expect("write svg sentinel");
     std::fs::write(&prev_png, png_sentinel).expect("write png sentinel");
 
     // 1. Oversized (> 64 KiB) valid JSON camera file must be rejected without touching outputs.
@@ -314,9 +317,10 @@ fn camera_file_limit_non_regular_malformed_and_extreme_projection_preserve_exist
     )
     .expect("write tiny fov camera");
 
-    // 4. Non-regular path (directory).
+    // 4. Non-regular path (directory) and missing path.
     let dir_cam = dir.join("cam_dir");
     std::fs::create_dir_all(&dir_cam).expect("create dir camera");
+    let missing_cam = dir.join("missing.json");
 
     for (label, cam_file) in [
         ("oversized", &huge_cam),
@@ -324,8 +328,33 @@ fn camera_file_limit_non_regular_malformed_and_extreme_projection_preserve_exist
         ("tiny_ortho", &tiny_ortho_cam),
         ("tiny_fov", &tiny_fov_cam),
         ("directory", &dir_cam),
+        ("missing", &missing_cam),
     ] {
         let cam_str = cam_file.to_str().unwrap();
+
+        // Explicit --camera must still be validated before replacing GLB-only or SVG-only outputs.
+        let (code_glb, err_glb) = run_sculta(
+            &["eval", "--camera", cam_str, "--out", prev_glb.to_str().unwrap(), "-"],
+            script,
+        );
+        assert_eq!(code_glb, 1, "eval glb-only {label} should exit 1: {err_glb}");
+        assert_eq!(
+            std::fs::read(&prev_glb).unwrap(),
+            glb_sentinel,
+            "eval glb-only {label} must preserve existing GLB"
+        );
+
+        let (code_svg, err_svg) = run_sculta(
+            &["eval", "--camera", cam_str, "--draw", prev_svg.to_str().unwrap(), "-"],
+            script,
+        );
+        assert_eq!(code_svg, 1, "eval svg-only {label} should exit 1: {err_svg}");
+        assert_eq!(
+            std::fs::read(&prev_svg).unwrap(),
+            svg_sentinel,
+            "eval svg-only {label} must preserve existing SVG"
+        );
+
         for quality in ["fast", "studio"] {
             // `eval --out prev.glb --render prev.png --camera <bad>` must fail BEFORE replacing prev.glb or prev.png.
             let (code, err) = run_sculta(
