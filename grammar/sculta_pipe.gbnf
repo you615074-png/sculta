@@ -2,7 +2,7 @@
 # Constrains Sculta-Pipe syntax. The evaluator checks names, arguments and geometry.
 # Resource calls are ordinary `call`s with string/keyword args, e.g. text3d("Hi", style="vector", font="a.ttf"),
 # import_svg("logo.svg", depth=2, width=40, center=true), load("logo.svg", depth=2), load_scene("a.glb", frames=true),
-# and `| mat("m", texture="albedo.png", emissive_texture="glow.png")`.
+# and `| mat("m", texture="albedo.png", emissive=(1,1,1), emissive_texture="glow.png") | unwrap()`.
 
 root       ::= ws-nl (stmt (nl stmt)*)? ws-nl ("#" [^\n]*)?
 stmt       ::= def-stmt | ident ws "=" ws expr | expr

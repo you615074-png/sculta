@@ -175,7 +175,7 @@ name = expr | op (multi-line |; _tmp local; del("name"); def f(a=1)=expr (persis
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz)):
 box(sx,sy,sz) cyl(r,h,segs=32,axis=z) [6:k*60deg] cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) icosphere(r,subdiv=1) torus(R,r,segs=32,rings=) pipe(ro,ri,h)
 revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) loft([(z,[(x,y),...]),...],t=0) sheet([[(x,y,z),...],...],t=0.02,closed=false) gear(z,m=,h=,bore=)
-arc_tube(center=,rx=,rz=,start=-90,end=90,r=) tube([(x,y,z),...],r=) thread(r0,r1,pitch,turns) text3d("T",height=,depth=,style=vector|pixel,font=)
+arc_tube(center=,rx=,rz=,start=-90,end=90,r=) tube([(x,y,z),...],r=) thread(r0,r1,pitch,turns) text3d("T",height=,depth=,style="pixel",font="a.ttf")
 Ops (| or op(m,...); add/cut take at=):
 add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=z) shell(t,open_top=true) subsurf(levels=1,crease=false)
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(a,b)|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
@@ -242,8 +242,8 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `load_scene(\"path.glb\", yup=, frames=false)` — place every GLB node as its own named part (`frames=true` keeps rigid parent frames); `load_solid(\"path.glb\")` unions them into one part\n\
              - `import_svg(\"path.svg\", depth=1, scale=, width=, height=, center=true)` (or `load(\"x.svg\", depth=)`) — extrude filled SVG paths/shapes at Z=0..depth; 1 SVG px = 1 unit; width=/height= fit the outline\n\
              - `text3d(\"Hi\", height=, depth=, style=\"vector\"|\"pixel\", font=\"path.ttf\", curve_tol=)` — default `vector` = case-sensitive printable ASCII; `font=` reads a TrueType .ttf (any glyph it maps); `pixel` = legacy 5x7 block font\n\
-             - `mat(..., texture=\"albedo.png\", emissive_texture=\"glow.png\")` — bind PNGs as glTF base-color/emissive textures (needs UVs: add `| unwrap()`)\n\
-             - Files: native reads obey `--root`/`SCULTA_MCP_ROOT` and `--no-fs`; an uploaded asset with the same key is used first (fonts/textures 16 MiB, SVG 8 MiB max)\n\
+             - `mat(\"m\", texture=\"albedo.png\", emissive=(1,1,1), emissive_texture=\"glow.png\") | unwrap()` — bind 8-bit PNGs (<=4096 px) as glTF base-color/emissive textures; UVs from `unwrap()` are required, and `emissive=` scales the emissive texture (default black); identical images are shared, 64 MiB per scene\n\
+             - Files: an uploaded/attached asset with the same key is used first. Disk reads: CLI `sculta eval` honours `--no-fs` and `--fs-root`/`--allow-import-dir DIR`; `sculta-mcp` limits them to `--root DIR`/`SCULTA_MCP_ROOT`. Regular files only (fonts/textures 16 MiB, SVG 8 MiB max)\n\
              - `features(part)` — compile & cache compact CAD facts (planes, bores/bosses, symmetry, wall thickness)"
         ),
         "scene" => Ok(

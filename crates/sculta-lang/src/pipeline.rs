@@ -814,6 +814,10 @@ fn max_call_positional(name: &str) -> Option<usize> {
     })
 }
 
+/// Smallest and largest XY extent an imported SVG solid may have after scaling.
+const MIN_SVG_EXTENT: f64 = 1e-9;
+const MAX_SVG_EXTENT: f64 = 1e12;
+
 /// `load("x.svg")` routes to the SVG importer (by extension, case-insensitive).
 fn is_svg_source(kw: &HashMap<String, Val>, pos: &[Val]) -> bool {
     let path = kw.get("path").or_else(|| kw.get("file")).or_else(|| pos.first());
@@ -1611,6 +1615,35 @@ struct Parser<'a> {
     /// Index of the `if` that filters the list comprehension whose iterable is being parsed.
     /// It is a filter rather than a conditional expression.
     comp_filter_if: Option<usize>,
+    /// Textures bound by `mat(texture=...)`, built lazily from the scene's retained images.
+    textures: Option<TexturePool>,
+}
+
+/// Distinct encoded images the scene would retain, so repeated `mat(texture=...)` bindings
+/// share one allocation and the total stays under [`sculta_core::scene::MAX_SCENE_TEXTURE_BYTES`].
+#[derive(Default)]
+struct TexturePool {
+    by_key: HashMap<String, sculta_core::Texture>,
+    unique: Vec<Arc<[u8]>>,
+    bytes: usize,
+}
+
+impl TexturePool {
+    fn from_scene(scene: &Scene) -> Self {
+        let mut pool = Self::default();
+        for name in scene.part_names() {
+            let Ok(part) = scene.get_part(&name) else { continue };
+            for m in &part.materials {
+                for t in [&m.base_color_tex, &m.emissive_tex].into_iter().flatten() {
+                    if !pool.unique.iter().any(|d| **d == *t.data) {
+                        pool.bytes += t.data.len();
+                        pool.unique.push(Arc::clone(&t.data));
+                    }
+                }
+            }
+        }
+        pool
+    }
 }
 
 #[inline]
@@ -1853,30 +1886,78 @@ impl<'a> Parser<'a> {
                 0.0,
             ));
         }
+        // Extreme factors can overflow to infinity or collapse the outline; refuse both.
+        let bb = mesh.aabb();
+        let (w, h) = (bb.max.x - bb.min.x, bb.max.y - bb.min.y);
+        let volume = mesh.signed_volume();
+        let finite = mesh.verts.iter().all(|v| v.is_finite())
+            && w.is_finite()
+            && h.is_finite()
+            && volume.is_finite();
+        if !finite || w < MIN_SVG_EXTENT || h < MIN_SVG_EXTENT || volume <= 0.0 {
+            return Err(format!(
+                "{ctx}: scale/width/height give a degenerate or non-finite SVG solid (size {w:.3e} x {h:.3e}); use a factor that keeps the outline between {MIN_SVG_EXTENT:e} and about 1e12 units"
+            ));
+        }
+        if w.max(h) > MAX_SVG_EXTENT {
+            return Err(format!(
+                "{ctx}: SVG solid would be {:.3e} units wide; the limit is {MAX_SVG_EXTENT:e}",
+                w.max(h)
+            ));
+        }
         Ok(mesh)
     }
 
     /// Read a PNG for `mat(texture=)` / `mat(emissive_texture=)` through the import sandbox.
-    fn read_png_texture(&self, path_or_key: &str, ctx: &str) -> Result<sculta_core::Texture, String> {
+    /// The image must decode (bounded 8-bit PNG decoder), identical images share one `Arc`, and
+    /// the scene's distinct texture bytes stay under `MAX_SCENE_TEXTURE_BYTES`.
+    fn read_png_texture(&mut self, path_or_key: &str, ctx: &str) -> Result<sculta_core::Texture, String> {
         const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+        use sculta_core::scene::{MAX_SCENE_TEXTURE_BYTES, MAX_TEXTURE_BYTES};
+        let pool = self
+            .textures
+            .get_or_insert_with(|| TexturePool::from_scene(self.scene));
+        if let Some(t) = pool.by_key.get(path_or_key) {
+            return Ok(t.clone());
+        }
         let bytes = self
             .scene
-            .read_resource_bytes(path_or_key, sculta_core::scene::MAX_TEXTURE_BYTES)
+            .read_resource_bytes(path_or_key, MAX_TEXTURE_BYTES)
             .map_err(|e| format!("{ctx}: texture: {e}"))?;
         if !bytes.starts_with(PNG_MAGIC) {
             return Err(format!("{ctx}: texture '{path_or_key}' is not a PNG image"));
         }
+        sculta_core::render::texture::decode_png(&bytes).map_err(|e| {
+            format!("{ctx}: texture '{path_or_key}' is not a valid 8-bit PNG: {e}")
+        })?;
+        let data = match pool.unique.iter().find(|d| ***d == *bytes) {
+            Some(d) => Arc::clone(d),
+            None => {
+                if pool.bytes.saturating_add(bytes.len()) > MAX_SCENE_TEXTURE_BYTES {
+                    return Err(format!(
+                        "{ctx}: texture '{path_or_key}' would exceed the scene texture budget of {MAX_SCENE_TEXTURE_BYTES} bytes ({} already bound)",
+                        pool.bytes
+                    ));
+                }
+                let d: Arc<[u8]> = Arc::from(bytes.into_owned());
+                pool.bytes += d.len();
+                pool.unique.push(Arc::clone(&d));
+                d
+            }
+        };
         let name = std::path::Path::new(path_or_key)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("texture")
             .to_string();
-        Ok(sculta_core::Texture {
+        let tex = sculta_core::Texture {
             name,
             mime: "image/png",
-            data: Arc::from(bytes.into_owned()),
+            data,
             sampler: [0; 4],
-        })
+        };
+        pool.by_key.insert(path_or_key.to_string(), tex.clone());
+        Ok(tex)
     }
 
     fn map_scene_err(&mut self, ctx: &str, err: sculta_core::SceneError) -> String {
@@ -4240,8 +4321,12 @@ impl<'a> Parser<'a> {
             mesh.rotate_deg(rv.x, rv.y, rv.z);
         }
         if name != "arc_tube" {
-            // `center=true|false` is the SVG centering flag, not a placement point.
-            let center_point = kw.get("center").filter(|v| !matches!(v, Val::Bool(_)));
+            // For SVG imports `center=true|false` is the centering flag, not a placement point.
+            let svg_call = name == "import_svg"
+                || (matches!(name, "load" | "import") && is_svg_source(&kw, &pos));
+            let center_point = kw
+                .get("center")
+                .filter(|v| !(svg_call && matches!(v, Val::Bool(_))));
             if let Some(at) = kw.get("at").or(center_point) {
                 let pts = at.as_vec3_list(&ctx)?;
                 if pts.len() > MAX_BATCH_POINTS {
@@ -4832,6 +4917,9 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(1.0) as f32;
+                if !emissive_strength.is_finite() {
+                    return Err(format!("{ctx}: emissive_strength must be a finite number"));
+                }
                 let transmission = kw
                     .get("transmission")
                     .map(|v| v.as_num(&ctx))
@@ -5492,6 +5580,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         invariant_err: None,
         name_only_mats: HashMap::new(),
         comp_filter_if: None,
+        textures: None,
     };
     p.run().map_err(|msg| {
         p.invariant_err

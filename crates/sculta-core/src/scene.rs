@@ -31,6 +31,105 @@ pub const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
 /// Largest PNG `mat(texture=...)` / `mat(emissive_texture=...)` reads (16 MiB).
 pub const MAX_TEXTURE_BYTES: usize = 16 * 1024 * 1024;
+/// Total distinct encoded texture bytes a scene may retain once `mat(texture=...)` adds one
+/// (64 MiB). Identical images share one allocation and count once.
+pub const MAX_SCENE_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+
+/// `O_NONBLOCK` for the platforms whose value is known without a `libc` dependency.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NONBLOCK: Option<i32> = Some(0x4);
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "mips", target_arch = "mips64")
+))]
+const O_NONBLOCK: Option<i32> = Some(0x80);
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const O_NONBLOCK: Option<i32> = Some(0x4000);
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))
+))]
+const O_NONBLOCK: Option<i32> = Some(0o4000);
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    ))
+))]
+const O_NONBLOCK: Option<i32> = None;
+
+/// Open a resource for reading without ever blocking on a FIFO or device: non-blocking open on
+/// Unix (the caller then checks the handle's type), and a best-effort regular-file pre-check
+/// where no non-blocking flag is available.
+fn open_resource_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match O_NONBLOCK {
+            Some(flag) => {
+                opts.custom_flags(flag);
+            }
+            None => precheck_regular(path)?,
+        }
+    }
+    #[cfg(not(unix))]
+    precheck_regular(path)?;
+    opts.open(path)
+}
+
+fn precheck_regular(path: &Path) -> std::io::Result<()> {
+    if std::fs::metadata(path)?.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("not a regular file"))
+    }
+}
+
+/// True when `opened` (metadata of an already opened handle) is the object currently at the
+/// canonical, root-checked `checked` path: the path still resolves to itself (no ancestor became
+/// a symlink) and, on Unix, names the same device and inode. A swap between check and open,
+/// even one undone before this runs, therefore never passes.
+fn opened_is_checked_path(checked: &Path, opened: &std::fs::Metadata) -> bool {
+    if std::fs::canonicalize(checked).ok().as_deref() != Some(checked) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(checked) {
+            Ok(now) => now.dev() == opened.dev() && now.ino() == opened.ino(),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        opened.is_file()
+    }
+}
 
 const OVERLAP_HINT: &str = "Split the shells into separate parts or use union=true with mirror, array or radial.";
 
@@ -754,29 +853,35 @@ impl Scene {
     /// Read the raw bytes of a non-mesh resource (font, SVG, texture) for `Sculta-Pipe`.
     ///
     /// An attached in-memory asset with the exact key wins (works under `--no-fs` and in
-    /// WASM). Otherwise the path goes through the same sandbox as `load()`: rejected when
-    /// `allow_fs_import` is off, and resolved through symlinks and `..` against
-    /// `fs_import_root` / [`Scene::fs_import_roots`] when any root is set. The file must be a
-    /// regular file of at most `max_bytes`; the read itself is capped too, so a file that grows
-    /// after the size check (or a device node) cannot exhaust memory.
+    /// WASM). Empty keys and keys containing NUL are refused before any lookup. Otherwise the
+    /// path goes through the same sandbox as `load()`: rejected when `allow_fs_import` is off,
+    /// and resolved through symlinks and `..` against `fs_import_root` /
+    /// [`Scene::fs_import_roots`] when any root is set.
+    ///
+    /// The file is opened without blocking (a FIFO, socket or device never stalls the open), its
+    /// type and size are checked on the opened handle, and with roots set the opened handle must
+    /// still be the object at the checked canonical path (same device and inode on Unix, so an
+    /// ancestor or final component swapped between check and open is refused). The read is
+    /// capped at `max_bytes`, so a file that grows after the size check cannot exhaust memory.
     pub fn read_resource_bytes(
         &self,
         path_or_key: &str,
         max_bytes: usize,
     ) -> Result<std::borrow::Cow<'_, [u8]>, String> {
         use std::io::Read;
-        let too_big = || format!("'{path_or_key}' exceeds the {} byte limit", max_bytes);
+        let too_big = || format!("'{path_or_key}' exceeds the {max_bytes} byte limit");
+        if path_or_key.is_empty() || path_or_key.contains('\0') {
+            return Err("resource path must be a non-empty string without NUL".into());
+        }
         if let Some(bytes) = self.assets.get(path_or_key) {
             if bytes.len() > max_bytes {
                 return Err(too_big());
             }
             return Ok(std::borrow::Cow::Borrowed(bytes));
         }
-        if path_or_key.is_empty() || path_or_key.contains('\0') {
-            return Err("resource path must be a non-empty string".into());
-        }
         let path = self.resolve_import_path(path_or_key)?;
-        let file = std::fs::File::open(&path)
+        let rooted = self.fs_import_root.is_some() || !self.fs_import_roots().is_empty();
+        let file = open_resource_nonblocking(&path)
             .map_err(|e| format!("cannot open '{path_or_key}': {e}"))?;
         let meta = file
             .metadata()
@@ -784,11 +889,17 @@ impl Scene {
         if !meta.is_file() {
             return Err(format!("'{path_or_key}' is not a regular file"));
         }
+        if rooted && !opened_is_checked_path(&path, &meta) {
+            return Err(format!(
+                "filesystem import path '{path_or_key}' changed while it was opened"
+            ));
+        }
         if meta.len() > max_bytes as u64 {
             return Err(too_big());
         }
+        let cap = max_bytes.saturating_add(1) as u64;
         let mut out = Vec::with_capacity(meta.len() as usize);
-        file.take(max_bytes as u64 + 1)
+        file.take(cap)
             .read_to_end(&mut out)
             .map_err(|e| format!("cannot read '{path_or_key}': {e}"))?;
         if out.len() > max_bytes {
@@ -3022,6 +3133,54 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Simulates the check-then-open race deterministically: the path is checked while it names
+    /// a file inside the root, but the handle belongs to another object (as if an ancestor had
+    /// been swapped for a symlink before `open` and swapped back afterwards).
+    #[test]
+    fn opened_handle_must_be_the_checked_path() {
+        let base = std::env::temp_dir().join(format!("sculta_scene_toctou_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("root/d")).expect("mkdir root");
+        std::fs::create_dir_all(base.join("outside")).expect("mkdir outside");
+        std::fs::write(base.join("root/d/x.bin"), b"inside").expect("write inside");
+        std::fs::write(base.join("outside/x.bin"), b"outside").expect("write outside");
+        let checked = std::fs::canonicalize(base.join("root/d/x.bin")).expect("canonical");
+        let same = std::fs::File::open(&checked).and_then(|f| f.metadata()).expect("meta");
+        assert!(opened_is_checked_path(&checked, &same));
+        #[cfg(unix)]
+        {
+            let other = std::fs::File::open(base.join("outside/x.bin"))
+                .and_then(|f| f.metadata())
+                .expect("meta");
+            assert!(!opened_is_checked_path(&checked, &other));
+            // An ancestor that is now a symlink no longer resolves to the checked path.
+            std::fs::rename(base.join("root/d"), base.join("root/d_real")).expect("rename");
+            std::os::unix::fs::symlink(base.join("outside"), base.join("root/d")).expect("symlink");
+            assert!(!opened_is_checked_path(&checked, &same));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_resource_is_refused_without_blocking() {
+        let base = std::env::temp_dir().join(format!("sculta_scene_fifo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let fifo = base.join("f.svg");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.to_string_lossy().into_owned();
+        std::thread::spawn(move || {
+            let _ = tx.send(Scene::new().read_resource_bytes(&path, 64).map(|b| b.len()));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("opening a FIFO must not block");
+        assert!(got.is_err_and(|e| e.contains("not a regular file")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn lint_tells_a_sealed_void_from_an_inside_out_shell_outside_the_body() {

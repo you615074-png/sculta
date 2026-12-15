@@ -336,11 +336,265 @@ fn mat_texture_binds_png_and_exports_to_glb() {
 
 #[test]
 fn spec_documents_resources_and_load_scene() {
-    for needle in ["font=", "style=vector|pixel", "texture=", "load_scene", "import_svg"] {
+    for needle in ["font=", "style=\"pixel\"", "texture=", "load_scene", "import_svg"] {
         assert!(SPEC_PIPE.contains(needle), "SPEC_PIPE lacks {needle}");
     }
     let topic = spec_topic("remesh").unwrap();
-    for needle in ["load_scene(", "load_solid(", "import_svg(", "font=", "texture=", "--no-fs", "--root"] {
+    for needle in ["load_scene(", "load_solid(", "import_svg(", "font=", "texture=", "--no-fs", "--fs-root", "--root", "SCULTA_MCP_ROOT"] {
         assert!(topic.contains(needle), "remesh topic lacks {needle}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Security review follow-ups (FIFO open, check/open race, texture budget, PNG integrity,
+// extreme SVG scaling and smaller input checks).
+// ---------------------------------------------------------------------------------------------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// A valid 8-bit RGB PNG of `w` x `h` filled with `fill`, using stored (uncompressed) deflate
+/// blocks so the encoded size is predictable.
+fn png_rgb(w: u32, h: u32, fill: u8) -> Vec<u8> {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend(crc32(&body).to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity((h * (w * 3 + 1)) as usize);
+    for _ in 0..h {
+        raw.push(0);
+        raw.extend(std::iter::repeat_n(fill, (w * 3) as usize));
+    }
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (i, block) in blocks.iter().enumerate() {
+        z.push(u8::from(i + 1 == blocks.len()));
+        let len = block.len() as u16;
+        z.extend(len.to_le_bytes());
+        z.extend((!len).to_le_bytes());
+        z.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + u32::from(x)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    z.extend(((b << 16) | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = w.to_be_bytes().to_vec();
+    ihdr.extend(h.to_be_bytes());
+    ihdr.extend([8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// Run `f` on another thread and fail the test if it does not return within `secs`.
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(secs))
+        .expect("resource read blocked instead of returning")
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_without_writer_is_refused_without_blocking() {
+    let (root, _) = sandbox("fifo");
+    let fifo = root.join("pipe.svg");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success());
+    let path = quoted(&fifo);
+    for rooted in [false, true] {
+        let (root, path) = (root.clone(), path.clone());
+        let errs = within(10, move || {
+            let mut s = strict();
+            if rooted {
+                s.set_fs_import_roots(vec![root]);
+            }
+            let direct = s.read_resource_bytes(&path, 1024).map(|b| b.len());
+            let svg = eval_script(&mut s, Dialect::Pipe, &format!("t = import_svg(\"{path}\")"));
+            let font = eval_script(&mut s, Dialect::Pipe, &format!("t = text3d(\"A\", font=\"{path}\")"));
+            let tex = eval_script(&mut s, Dialect::Pipe, &format!("t = box(1,1,1) | mat(\"m\", texture=\"{path}\")"));
+            [direct.err(), svg.err(), font.err(), tex.err()]
+        });
+        for err in errs {
+            let err = err.expect("FIFO must be refused");
+            assert!(err.contains("not a regular file"), "rooted={rooted}: {err}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ancestor_swapped_between_check_and_open_never_reads_outside_root() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (root, outside) = sandbox("swap");
+    let real = root.join("real");
+    std::fs::create_dir_all(&real).expect("mkdir real");
+    std::fs::write(real.join("x.bin"), b"inside").expect("write inside");
+    std::fs::write(outside.join("x.bin"), b"OUTSIDE").expect("write outside");
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+    let sw = root.join("sw");
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let swapper = {
+        let (stop, real, link, sw) = (std::sync::Arc::clone(&stop), real, link, sw.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = std::fs::rename(&real, &sw);
+                let _ = std::fs::rename(&sw, &real);
+                let _ = std::fs::rename(&link, &sw);
+                let _ = std::fs::rename(&sw, &link);
+            }
+        })
+    };
+    let mut s = strict();
+    s.set_fs_import_roots(vec![root]);
+    let path = quoted(&sw.join("x.bin"));
+    let start = std::time::Instant::now();
+    let mut leaked = None;
+    while start.elapsed() < std::time::Duration::from_secs(1) {
+        if let Ok(bytes) = s.read_resource_bytes(&path, 64) {
+            if &*bytes != b"inside" {
+                leaked = Some(bytes.into_owned());
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().expect("swapper");
+    // How often the race window lines up varies; what matters is that nothing outside leaked.
+    assert_eq!(leaked, None, "read a file outside the root through a swapped ancestor");
+}
+
+#[test]
+fn repeated_texture_bindings_share_one_allocation() {
+    let mut s = strict();
+    s.allow_fs_import = false;
+    s.insert_asset("a.png", PNG_1X1.to_vec());
+    s.insert_asset("b.png", PNG_1X1.to_vec());
+    let script: String = (0..12)
+        .map(|i| format!("p{i} = box(1,1,1) | mat(\"m{i}\", texture=\"a.png\", emissive_texture=\"{}\")\n", if i % 2 == 0 { "a.png" } else { "b.png" }))
+        .collect();
+    eval_script(&mut s, Dialect::Pipe, &script).expect("bind textures");
+    // A later evaluation reuses the images already retained by the scene.
+    eval_script(&mut s, Dialect::Pipe, "q = box(1,1,1) | mat(\"q\", texture=\"b.png\")").expect("rebind");
+    let mut ptrs = std::collections::BTreeSet::new();
+    for name in s.part_names() {
+        for m in &s.get_part(&name).expect("part").materials {
+            for t in [&m.base_color_tex, &m.emissive_tex].into_iter().flatten() {
+                ptrs.insert(t.data.as_ptr() as usize);
+            }
+        }
+    }
+    assert_eq!(ptrs.len(), 1, "identical PNGs must share one Arc, got {}", ptrs.len());
+}
+
+#[test]
+fn distinct_textures_over_the_scene_budget_are_refused() {
+    use sculta_core::scene::MAX_SCENE_TEXTURE_BYTES;
+    // 4096 x 1150 RGB stored PNGs are ~14.1 MiB each: four fit in 64 MiB, a fifth does not.
+    let mut s = strict();
+    s.allow_fs_import = false;
+    let mut size = 0;
+    for i in 0..5u8 {
+        let png = png_rgb(4096, 1150, i);
+        assert!(png.len() <= MAX_TEXTURE_BYTES);
+        size = png.len();
+        s.insert_asset(format!("t{i}.png"), png);
+    }
+    assert!(4 * size <= MAX_SCENE_TEXTURE_BYTES && 5 * size > MAX_SCENE_TEXTURE_BYTES);
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "a = box(1,1,1) | mat(\"a\", texture=\"t0.png\", emissive_texture=\"t1.png\")\n\
+         b = box(1,1,1) | mat(\"b\", texture=\"t2.png\")\n\
+         _c = box(1,1,1) | mat(\"c\", texture=\"t0.png\")",
+    )
+    .expect("three distinct textures fit");
+    // Budget spans evaluations: the scene already retains three images.
+    eval_script(&mut s, Dialect::Pipe, "d = box(1,1,1) | mat(\"d\", texture=\"t3.png\")").expect("fourth fits");
+    let err = eval_script(&mut s, Dialect::Pipe, "e = box(1,1,1) | mat(\"e\", emissive_texture=\"t4.png\")").unwrap_err();
+    assert!(err.contains("scene texture budget"), "{err}");
+    assert!(s.get_part("e").is_err());
+    // Rebinding an image the scene already holds is free.
+    eval_script(&mut s, Dialect::Pipe, "f = box(1,1,1) | mat(\"f\", texture=\"t3.png\")").expect("reuse");
+}
+
+#[test]
+fn truncated_or_corrupt_png_textures_are_refused() {
+    let mut s = strict();
+    s.allow_fs_import = false;
+    s.insert_asset("sig.png", PNG_1X1[..8].to_vec());
+    s.insert_asset("cut.png", PNG_1X1[..PNG_1X1.len() - 12].to_vec());
+    let mut bad_crc = PNG_1X1.to_vec();
+    bad_crc[30] ^= 0xFF;
+    s.insert_asset("crc.png", bad_crc);
+    for key in ["sig.png", "cut.png", "crc.png"] {
+        for slot in ["texture", "base_color_texture", "emissive_texture"] {
+            let err = eval_script(&mut s, Dialect::Pipe, &format!("x = box(1,1,1) | mat(\"m\", {slot}=\"{key}\")")).unwrap_err();
+            assert!(err.contains("not a valid 8-bit PNG"), "{slot}={key}: {err}");
+        }
+    }
+    assert!(s.get_part("x").is_err());
+}
+
+#[test]
+fn extreme_svg_scaling_is_refused_in_both_modes() {
+    for strict_mode in [true, false] {
+        let mut s = Scene::new();
+        s.strict_manifold = strict_mode;
+        s.allow_fs_import = false;
+        s.insert_asset("logo.svg", SVG_RECT.as_bytes().to_vec());
+        for args in ["scale=1e308", "height=1e308", "width=1e200", "scale=1e-300", "width=1e-320", "width=1e13"] {
+            for call in ["import_svg", "load"] {
+                let script = format!("x = {call}(\"logo.svg\", depth=1, {args})");
+                let err = eval_script(&mut s, Dialect::Pipe, &script).unwrap_err();
+                assert!(err.contains("SVG"), "strict={strict_mode} {script}: {err}");
+                assert!(s.get_part("x").is_err(), "strict={strict_mode} {script} kept a part");
+            }
+        }
+        eval_script(&mut s, Dialect::Pipe, "ok = import_svg(\"logo.svg\", depth=1e5, width=1e6)").expect("large but finite fit");
+    }
+}
+
+#[test]
+fn review_small_input_checks() {
+    let mut s = strict();
+    s.allow_fs_import = false;
+    s.insert_asset("glow.png", PNG_1X1.to_vec());
+    // Non-finite after narrowing to f32.
+    let err = eval_script(&mut s, Dialect::Pipe, "x = box(1,1,1) | mat(\"m\", texture=\"glow.png\", emissive=(1,1,1), emissive_strength=1e100)").unwrap_err();
+    assert!(err.contains("emissive_strength"), "{err}");
+    // Empty and NUL keys are refused even when such an asset was attached.
+    s.insert_asset("", PNG_1X1.to_vec());
+    s.insert_asset("a\0b", PNG_1X1.to_vec());
+    assert!(s.read_resource_bytes("", 1 << 20).is_err());
+    assert!(s.read_resource_bytes("a\0b", 1 << 20).is_err());
+    assert!(eval_script(&mut s, Dialect::Pipe, "x = box(1,1,1) | mat(\"m\", texture=\"\")").is_err());
+    // A boolean center= is only the SVG centering flag; other primitives keep the point check.
+    assert!(eval_script(&mut s, Dialect::Pipe, "x = box(1,1,1, center=false)").is_err());
+    // The cap + 1 read bound must not overflow.
+    let (root, _) = sandbox("cap");
+    std::fs::write(root.join("f.bin"), b"abc").expect("write");
+    let s = Scene::new();
+    assert_eq!(&*s.read_resource_bytes(&quoted(&root.join("f.bin")), usize::MAX).expect("read"), b"abc");
 }
